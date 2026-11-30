@@ -1039,6 +1039,188 @@ func TestBackupService_RetentionPrunesRecordWhoseArchiveDisappeared(t *testing.T
 	}
 }
 
+// TestBackupService_RetentionIgnoresRunningRows reproduces the reviewer's probe with X a
+// stale running row, the row a run leaves behind when it dies between the record insert
+// and the update. With retention 2, the completed runs A and B before it and C after it,
+// the window must still hold the two newest completed archives and X must stay untouched,
+// instead of B and A being deleted to make room for a run that holds no archive.
+func TestBackupService_RetentionIgnoresRunningRows(t *testing.T) {
+	svc := newBackupService(t, 2)
+	ctx := context.Background()
+
+	if _, err := svc.CreateBackup(ctx, domain.BackupTriggerCLI); err != nil {
+		t.Fatalf("first CreateBackup() error: %v", err)
+	}
+	time.Sleep(1100 * time.Millisecond) // Distinct created_at seconds keep the order deterministic.
+	second, err := svc.CreateBackup(ctx, domain.BackupTriggerCLI)
+	if err != nil {
+		t.Fatalf("second CreateBackup() error: %v", err)
+	}
+	time.Sleep(1100 * time.Millisecond)
+
+	// Nothing marks a stale running row: the status is written once, when the run starts.
+	stale := &domain.BackupRecord{
+		Filename:    "zfaktury-backup-2020-01-02T03-04-05.tar.gz",
+		Status:      domain.BackupStatusRunning,
+		Trigger:     domain.BackupTriggerCLI,
+		Destination: svc.cfg.Destination,
+	}
+	if err := svc.repo.Create(ctx, stale); err != nil {
+		t.Fatalf("creating the running record: %v", err)
+	}
+	time.Sleep(1100 * time.Millisecond)
+
+	newest, err := svc.CreateBackup(ctx, domain.BackupTriggerCLI)
+	if err != nil {
+		t.Fatalf("last CreateBackup() error: %v", err)
+	}
+
+	// The two newest completed archives keep the window; the oldest completed one is the
+	// only archive the run may delete.
+	want := []string{
+		filepath.Join(svc.cfg.Destination, second.Filename),
+		filepath.Join(svc.cfg.Destination, newest.Filename),
+	}
+	slices.Sort(want)
+	if got := archivesIn(t, svc.cfg.Destination); !slices.Equal(got, want) {
+		t.Errorf("archives = %v, want the two newest completed %v", got, want)
+	}
+
+	records := listRecords(t, svc)
+	if len(records) != 3 {
+		t.Fatalf("records = %d, want the two completed rows and the running one", len(records))
+	}
+	if records[0].ID != newest.ID || records[1].ID != stale.ID || records[2].ID != second.ID {
+		t.Errorf("records = %d, %d, %d, want %d, %d, %d",
+			records[0].ID, records[1].ID, records[2].ID, newest.ID, stale.ID, second.ID)
+	}
+	if records[1].Status != domain.BackupStatusRunning {
+		t.Errorf("running record Status = %q, want it left at %q", records[1].Status, domain.BackupStatusRunning)
+	}
+}
+
+// TestBackupService_RetentionPrunesLegacyPartialArchive reproduces the same probe with X a
+// failed row from a build before the partial-archive cleanup: a truncated file sits at its
+// path and the row recorded no archive size. It must take no slot from the completed pair,
+// and the truncated file goes with the row.
+func TestBackupService_RetentionPrunesLegacyPartialArchive(t *testing.T) {
+	svc := newBackupService(t, 2)
+	ctx := context.Background()
+
+	if _, err := svc.CreateBackup(ctx, domain.BackupTriggerCLI); err != nil {
+		t.Fatalf("first CreateBackup() error: %v", err)
+	}
+	time.Sleep(1100 * time.Millisecond) // Distinct created_at seconds keep the order deterministic.
+	second, err := svc.CreateBackup(ctx, domain.BackupTriggerCLI)
+	if err != nil {
+		t.Fatalf("second CreateBackup() error: %v", err)
+	}
+	time.Sleep(1100 * time.Millisecond)
+
+	// A build failure from before this change: the run died after creating the archive
+	// file, left 12 bytes of it and recorded no size. Nothing about it is restorable.
+	partialName := "zfaktury-backup-2020-01-02T03-04-06.tar.gz"
+	partialPath := filepath.Join(svc.cfg.Destination, partialName)
+	if err := os.WriteFile(partialPath, []byte("truncated-12"), 0o644); err != nil {
+		t.Fatalf("WriteFile() error: %v", err)
+	}
+	legacy := &domain.BackupRecord{
+		Filename:     partialName,
+		Status:       domain.BackupStatusFailed,
+		Trigger:      domain.BackupTriggerCLI,
+		Destination:  svc.cfg.Destination,
+		ErrorMessage: "adding documents to archive: permission denied",
+	}
+	if err := svc.repo.Create(ctx, legacy); err != nil {
+		t.Fatalf("creating the failed record: %v", err)
+	}
+	time.Sleep(1100 * time.Millisecond)
+
+	newest, err := svc.CreateBackup(ctx, domain.BackupTriggerCLI)
+	if err != nil {
+		t.Fatalf("last CreateBackup() error: %v", err)
+	}
+
+	want := []string{
+		filepath.Join(svc.cfg.Destination, second.Filename),
+		filepath.Join(svc.cfg.Destination, newest.Filename),
+	}
+	slices.Sort(want)
+	if got := archivesIn(t, svc.cfg.Destination); !slices.Equal(got, want) {
+		t.Errorf("archives = %v, want the two completed %v with the truncated file pruned", got, want)
+	}
+	if _, statErr := os.Stat(partialPath); !os.IsNotExist(statErr) {
+		t.Errorf("truncated file must be pruned with its row, stat error = %v", statErr)
+	}
+
+	records := listRecords(t, svc)
+	if len(records) != 2 {
+		t.Fatalf("records = %d, want the 2 completed ones after the legacy row is pruned", len(records))
+	}
+	if records[0].ID != newest.ID || records[1].ID != second.ID {
+		t.Errorf("records = %d, %d, want %d, %d", records[0].ID, records[1].ID, newest.ID, second.ID)
+	}
+}
+
+// TestBackupService_RetentionKeepsRelativeDestinationArchive pins a destination given as a
+// relative path, the CLI --output case. The run records it absolute, so a retention pass
+// that happens in another working directory still finds the kept archive on disk. A check
+// against that directory would miss it, prune the row and leave the file behind.
+func TestBackupService_RetentionKeepsRelativeDestinationArchive(t *testing.T) {
+	workDir := t.TempDir()
+	t.Chdir(workDir)
+
+	uploadErr := errors.New("bucket unreachable")
+	remote := &fakeRemoteStorage{}
+	svc := newBackupServiceWithStorage(t, 2, "backups", NewLocalAndRemoteStorage("backups", remote))
+	ctx := context.Background()
+
+	completed, err := svc.CreateBackup(ctx, domain.BackupTriggerCLI)
+	if err != nil {
+		t.Fatalf("completed CreateBackup() error: %v", err)
+	}
+	time.Sleep(1100 * time.Millisecond) // Distinct created_at seconds keep the order deterministic.
+
+	// A failed upload keeps a complete local archive, so its row holds a retention slot.
+	remote.uploadErr = uploadErr
+	failedRun, err := svc.CreateBackup(ctx, domain.BackupTriggerCLI)
+	if !errors.Is(err, uploadErr) {
+		t.Fatalf("failing CreateBackup() error = %v, want it to wrap %v", err, uploadErr)
+	}
+	destDir, err := filepath.Abs("backups")
+	if err != nil {
+		t.Fatalf("Abs() error: %v", err)
+	}
+	if failedRun.Destination != destDir {
+		t.Errorf("Destination = %q, want the absolute %q", failedRun.Destination, destDir)
+	}
+	failedPath := filepath.Join(destDir, failedRun.Filename)
+	if _, statErr := os.Stat(failedPath); statErr != nil {
+		t.Fatalf("failed upload must keep its archive: %v", statErr)
+	}
+
+	// The retention pass happens in another working directory, as a later CLI run or a
+	// scheduled run of the app does.
+	t.Chdir(t.TempDir())
+	if err := svc.applyRetention(ctx); err != nil {
+		t.Fatalf("applyRetention() error: %v", err)
+	}
+
+	records := listRecords(t, svc)
+	if len(records) != 2 {
+		t.Fatalf("records = %d, want the failed row kept beside the completed one", len(records))
+	}
+	if records[0].ID != failedRun.ID || records[1].ID != completed.ID {
+		t.Errorf("records = %d, %d, want %d, %d", records[0].ID, records[1].ID, failedRun.ID, completed.ID)
+	}
+	if _, statErr := os.Stat(failedPath); statErr != nil {
+		t.Errorf("kept archive must stay on disk: %v", statErr)
+	}
+	if got := archivesIn(t, destDir); len(got) != 2 {
+		t.Errorf("archives = %v, want the kept and the completed archive", got)
+	}
+}
+
 // TestUploadErrorIs pins the sentinel match to the sentinel itself. A target that wraps
 // the sentinel describes a different failure and must not be reported as a failed upload.
 func TestUploadErrorIs(t *testing.T) {
@@ -1059,11 +1241,19 @@ func TestUploadErrorIs(t *testing.T) {
 
 func TestRecordHasArchive(t *testing.T) {
 	dir := t.TempDir()
+	content := []byte("archive")
 	archive := filepath.Join(dir, "zfaktury-backup-2026-01-02T03-04-05.tar.gz")
-	if err := os.WriteFile(archive, []byte("archive"), 0o644); err != nil {
+	if err := os.WriteFile(archive, content, 0o644); err != nil {
 		t.Fatalf("WriteFile() error: %v", err)
 	}
 	filename := filepath.Base(archive)
+	sizeBytes := int64(len(content))
+
+	// A legacy build failure left an empty file at the path.
+	emptyName := "zfaktury-backup-2026-01-02T03-04-07.tar.gz"
+	if err := os.WriteFile(filepath.Join(dir, emptyName), nil, 0o644); err != nil {
+		t.Fatalf("WriteFile() error: %v", err)
+	}
 
 	tests := []struct {
 		name   string
@@ -1082,7 +1272,7 @@ func TestRecordHasArchive(t *testing.T) {
 		},
 		{
 			name:   "failed upload that kept its local archive",
-			record: domain.BackupRecord{Filename: filename, Status: domain.BackupStatusFailed, Destination: dir},
+			record: domain.BackupRecord{Filename: filename, Status: domain.BackupStatusFailed, Destination: dir, SizeBytes: sizeBytes},
 			want:   true,
 		},
 		{
@@ -1091,8 +1281,18 @@ func TestRecordHasArchive(t *testing.T) {
 			want:   false,
 		},
 		{
+			name:   "failed build that left an empty file",
+			record: domain.BackupRecord{Filename: emptyName, Status: domain.BackupStatusFailed, Destination: dir, SizeBytes: sizeBytes},
+			want:   false,
+		},
+		{
+			name:   "failed record without a recorded archive size",
+			record: domain.BackupRecord{Filename: filename, Status: domain.BackupStatusFailed, Destination: dir},
+			want:   false,
+		},
+		{
 			name:   "failed remote-only run",
-			record: domain.BackupRecord{Filename: filename, Status: domain.BackupStatusFailed, Destination: remoteOnlyDestinationLabel},
+			record: domain.BackupRecord{Filename: filename, Status: domain.BackupStatusFailed, Destination: remoteOnlyDestinationLabel, SizeBytes: sizeBytes},
 			want:   false,
 		},
 		{
@@ -1101,9 +1301,9 @@ func TestRecordHasArchive(t *testing.T) {
 			want:   false,
 		},
 		{
-			name:   "unfinished run is kept",
-			record: domain.BackupRecord{Filename: filename, Status: domain.BackupStatusRunning, Destination: dir},
-			want:   true,
+			name:   "running record is not an archive holder",
+			record: domain.BackupRecord{Filename: filename, Status: domain.BackupStatusRunning, Destination: dir, SizeBytes: sizeBytes},
+			want:   false,
 		},
 	}
 

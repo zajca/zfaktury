@@ -124,6 +124,19 @@ func (s *BackupService) CreateBackup(ctx context.Context, trigger string) (*doma
 
 	// Resolve where the archive is built and whether it stays there after upload.
 	target := s.archiveTarget()
+	// A backend that keeps the archive records its directory in the history and a later
+	// retention run, possibly in another process with another working directory, stats
+	// that directory to decide whether the archive is still there. Resolve it once, here,
+	// so a relative destination cannot point a later run at a different place, where the
+	// archive would look missing, the row would be pruned and the file left behind.
+	if target.keepLocal {
+		absDir, err := filepath.Abs(target.dir)
+		if err != nil {
+			return nil, fmt.Errorf("resolving backup destination %q: %w", target.dir, err)
+		}
+		target.dir = absDir
+		target.label = absDir
+	}
 	if err := os.MkdirAll(target.dir, 0o755); err != nil {
 		return nil, fmt.Errorf("creating backup destination directory: %w", err)
 	}
@@ -440,15 +453,20 @@ func (s *BackupService) applyRetention(ctx context.Context) error {
 
 	// A record consumes a retention slot only when an archive for it can still exist.
 	// A failed run that left no archive holds no data a window has to protect, and
-	// letting it take a slot would push a real backup out of the window.
+	// letting it take a slot would push a real backup out of the window. A running run
+	// is left alone: the run that owns it, or a later pass once it finished, settles the
+	// row, and while it runs it holds nothing this pass may count or prune.
 	window := make([]domain.BackupRecord, 0, len(records))
-	var orphaned []domain.BackupRecord
+	var prunable []domain.BackupRecord
 	for _, r := range records {
+		if r.Status == domain.BackupStatusRunning {
+			continue
+		}
 		if recordHasArchive(r) {
 			window = append(window, r)
 			continue
 		}
-		orphaned = append(orphaned, r)
+		prunable = append(prunable, r)
 	}
 
 	// Records are ordered by created_at DESC from the repo, so the newest archives
@@ -473,7 +491,7 @@ func (s *BackupService) applyRetention(ctx context.Context) error {
 	// Prune the records whose archive is gone. Their storage delete is best effort:
 	// there is nothing left to remove, so a backend error must not fail the run or
 	// keep the row in the history.
-	for _, r := range orphaned {
+	for _, r := range prunable {
 		if err := s.storage.Delete(ctx, r.Filename); err != nil {
 			slog.Warn("retention: no archive to delete for a pruned record",
 				"id", r.ID, "filename", r.Filename, "error", err)
@@ -512,17 +530,23 @@ func localArchivePath(r domain.BackupRecord) (string, bool) {
 
 // recordHasArchive reports whether an archive for the record can still exist. A
 // completed record always has one, in its destination directory or in the bucket. A
-// failed record has one only when its local destination still holds the archive file,
-// which is the case for a failed upload in the CLI layout but not for a build failure
-// or for a serve run that staged the archive for S3.
+// failed record holds a restorable one only when the run got as far as writing an
+// archive: the record must carry its size and the local destination must still hold
+// that file, which is the case for a failed upload in the CLI layout. A build that
+// failed before writing an archive records no size, and a build from before the
+// partial-archive cleanup left a truncated file behind at the path: neither is a
+// backup. A running record is not an archive holder either - a killed run and a
+// concurrent run leave the same status behind - so it takes no slot; applyRetention
+// leaves its row to the run that owns it.
 func recordHasArchive(r domain.BackupRecord) bool {
 	if r.Status == domain.BackupStatusCompleted {
 		return true
 	}
 	if r.Status != domain.BackupStatusFailed {
-		// A run that never finished may have written an archive before it stopped, so
-		// the row is kept rather than guessed away.
-		return true
+		return false
+	}
+	if r.SizeBytes <= 0 {
+		return false
 	}
 
 	path, local := localArchivePath(r)
@@ -530,7 +554,10 @@ func recordHasArchive(r domain.BackupRecord) bool {
 		return false
 	}
 	info, err := os.Stat(path)
-	return err == nil && info.Mode().IsRegular()
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	return info.Size() > 0
 }
 
 // addFileToTar adds a single file to the tar archive under the given archive name.

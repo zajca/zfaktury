@@ -80,9 +80,9 @@ func NewS3Storage(cfg config.S3Config) (*S3Storage, error) {
 }
 
 // staging stages the archive in the system temp dir and drops the local copy once
-// the upload succeeded: the bucket holds the only copy.
+// the run is over: the bucket holds the only copy.
 func (s *S3Storage) staging() archiveTarget {
-	return archiveTarget{dir: os.TempDir(), label: "s3"}
+	return archiveTarget{dir: os.TempDir(), label: remoteOnlyDestinationLabel}
 }
 
 // Upload puts the local archive file into S3.

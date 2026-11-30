@@ -24,10 +24,10 @@ import (
 	"github.com/zajca/zfaktury/internal/version"
 )
 
-// UploadError marks a backup run that built a complete local archive and then
-// failed to upload it. The archive stays on disk for a retry, so a caller can report
-// it as kept; errors.Is(err, domain.ErrBackupUploadFailed) tells this failure apart
-// from a run that never produced an archive.
+// UploadError marks a backup run that built a complete archive and then failed to
+// upload it. A run that keeps a local copy leaves the archive on disk for a retry, so
+// a caller can report it as kept; errors.Is(err, domain.ErrBackupUploadFailed) tells
+// this failure apart from a run that never produced an archive.
 type UploadError struct {
 	Err error
 }
@@ -38,8 +38,10 @@ func (e *UploadError) Error() string { return "uploading backup archive: " + e.E
 // Unwrap exposes the cause of the upload failure.
 func (e *UploadError) Unwrap() error { return e.Err }
 
-// Is reports the upload step through domain.ErrBackupUploadFailed.
-func (e *UploadError) Is(target error) bool { return errors.Is(target, domain.ErrBackupUploadFailed) }
+// Is reports the upload step through domain.ErrBackupUploadFailed. Only the sentinel
+// itself matches: an error that merely wraps it addresses a different failure and
+// must not be reported as a failed upload.
+func (e *UploadError) Is(target error) bool { return target == domain.ErrBackupUploadFailed }
 
 // BackupStatus holds the current state of the backup system.
 type BackupStatus struct {
@@ -234,18 +236,24 @@ func (s *BackupService) performBackup(ctx context.Context, record *domain.Backup
 	record.SizeBytes = sizeBytes
 	record.FileCount = fileCount
 
-	// Upload to storage backend. A failed upload returns before the local archive is
-	// removed, so the archive stays available for a retry.
-	if err := s.storage.Upload(ctx, archivePath, filename); err != nil {
-		return &UploadError{Err: err}
-	}
-
-	// A remote-only backend stages the archive in a temp dir; drop the local copy
-	// only now that the upload succeeded.
-	if !target.keepLocal {
-		if err := os.Remove(archivePath); err != nil {
+	// A remote-only backend stages the archive in a temp dir that is the only place
+	// holding it. Drop the staged copy whatever the upload outcome is: a successful
+	// upload has the copy in the bucket, and a failed one leaves an archive nobody can
+	// reach, which would only occupy the temp dir forever. A destination that keeps a
+	// local copy keeps it here, so a failed upload leaves it available for a retry.
+	defer func() {
+		if target.keepLocal {
+			return
+		}
+		if err := os.Remove(archivePath); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			slog.Warn("failed to remove staged backup archive", "path", archivePath, "error", err)
 		}
+	}()
+
+	// Upload to storage backend. A failed upload returns before a kept local archive
+	// is touched, so the archive stays available for a retry.
+	if err := s.storage.Upload(ctx, archivePath, filename); err != nil {
+		return &UploadError{Err: err}
 	}
 
 	return nil
@@ -418,7 +426,8 @@ func (s *BackupService) getDBMigrationVersion(ctx context.Context) (int64, error
 	return v, nil
 }
 
-// applyRetention deletes the oldest backups beyond the configured retention count.
+// applyRetention deletes the oldest backups beyond the configured retention count and
+// prunes the records that hold no archive at all.
 func (s *BackupService) applyRetention(ctx context.Context) error {
 	if s.cfg.RetentionCount <= 0 {
 		return nil
@@ -429,38 +438,99 @@ func (s *BackupService) applyRetention(ctx context.Context) error {
 		return fmt.Errorf("listing backups for retention: %w", err)
 	}
 
-	// Count every record whose archive can exist on disk: a run whose upload failed
-	// keeps a complete local archive, so skipping failed records would let an outage
-	// grow the destination without bound.
-	tracked := make([]domain.BackupRecord, 0, len(records))
+	// A record consumes a retention slot only when an archive for it can still exist.
+	// A failed run that left no archive holds no data a window has to protect, and
+	// letting it take a slot would push a real backup out of the window.
+	window := make([]domain.BackupRecord, 0, len(records))
+	var orphaned []domain.BackupRecord
 	for _, r := range records {
-		if r.Status == domain.BackupStatusCompleted || r.Status == domain.BackupStatusFailed {
-			tracked = append(tracked, r)
+		if recordHasArchive(r) {
+			window = append(window, r)
+			continue
+		}
+		orphaned = append(orphaned, r)
+	}
+
+	// Records are ordered by created_at DESC from the repo, so the newest archives
+	// keep their slots and the oldest ones are dropped.
+	if len(window) > s.cfg.RetentionCount {
+		for _, r := range window[s.cfg.RetentionCount:] {
+			// Remove the archive first: a record whose archive is still in storage must
+			// survive, otherwise the next run has nothing left to retry.
+			if err := s.storage.Delete(ctx, r.Filename); err != nil {
+				slog.Error("retention: failed to delete backup archive, keeping the record",
+					"id", r.ID, "filename", r.Filename, "error", err)
+				continue
+			}
+			if err := s.repo.Delete(ctx, r.ID); err != nil {
+				slog.Error("retention: failed to delete backup record", "id", r.ID, "error", err)
+				continue
+			}
+			slog.Info("retention: deleted old backup", "id", r.ID, "filename", r.Filename)
 		}
 	}
 
-	if len(tracked) <= s.cfg.RetentionCount {
-		return nil
-	}
-
-	// Records are ordered by created_at DESC from the repo. Delete the oldest ones.
-	toDelete := tracked[s.cfg.RetentionCount:]
-	for _, r := range toDelete {
-		// Remove the archive first: a record whose archive is still in storage must
-		// survive, otherwise the next run has nothing left to retry.
+	// Prune the records whose archive is gone. Their storage delete is best effort:
+	// there is nothing left to remove, so a backend error must not fail the run or
+	// keep the row in the history.
+	for _, r := range orphaned {
 		if err := s.storage.Delete(ctx, r.Filename); err != nil {
-			slog.Error("retention: failed to delete backup archive, keeping the record",
+			slog.Warn("retention: no archive to delete for a pruned record",
 				"id", r.ID, "filename", r.Filename, "error", err)
-			continue
 		}
 		if err := s.repo.Delete(ctx, r.ID); err != nil {
-			slog.Error("retention: failed to delete backup record", "id", r.ID, "error", err)
+			slog.Error("retention: failed to delete record without an archive", "id", r.ID, "error", err)
 			continue
 		}
-		slog.Info("retention: deleted old backup", "id", r.ID, "filename", r.Filename)
+		slog.Info("retention: pruned record without an archive",
+			"id", r.ID, "filename", r.Filename, "status", r.Status, "destination", r.Destination)
 	}
 
 	return nil
+}
+
+// remoteOnlyDestinationLabel is the destination a backend records when it stages the
+// archive outside the destination directory and keeps no local copy. S3Storage is the
+// backend that does this today, for a serve run.
+const remoteOnlyDestinationLabel = "s3"
+
+// localArchivePath returns the path where the record's archive would sit on the local
+// file system and whether the record has a local copy at all.
+//
+// A destination that keeps the archive records a directory, the CLI layout included,
+// so the archive belongs at <destination>/<filename> whether the upload succeeded or
+// not. A remote-only backend records remoteOnlyDestinationLabel instead of a
+// directory: it stages the archive in a temporary directory and removes it at the end
+// of the run either way, so no local archive outlives the run and neither the record
+// nor the file system can be trusted to hold one.
+func localArchivePath(r domain.BackupRecord) (string, bool) {
+	if r.Destination == "" || r.Destination == remoteOnlyDestinationLabel {
+		return "", false
+	}
+	return filepath.Join(r.Destination, r.Filename), true
+}
+
+// recordHasArchive reports whether an archive for the record can still exist. A
+// completed record always has one, in its destination directory or in the bucket. A
+// failed record has one only when its local destination still holds the archive file,
+// which is the case for a failed upload in the CLI layout but not for a build failure
+// or for a serve run that staged the archive for S3.
+func recordHasArchive(r domain.BackupRecord) bool {
+	if r.Status == domain.BackupStatusCompleted {
+		return true
+	}
+	if r.Status != domain.BackupStatusFailed {
+		// A run that never finished may have written an archive before it stopped, so
+		// the row is kept rather than guessed away.
+		return true
+	}
+
+	path, local := localArchivePath(r)
+	if !local {
+		return false
+	}
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular()
 }
 
 // addFileToTar adds a single file to the tar archive under the given archive name.

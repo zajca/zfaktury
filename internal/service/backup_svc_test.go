@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -807,6 +808,314 @@ func TestBackupService_RetentionPrunesFailedUploads(t *testing.T) {
 	}
 }
 
+// TestBackupService_RetentionKeepsArchivesOverBuildFailures reproduces the reviewer's
+// probe: with retention 2, one real archive plus two build-failure rows, a successful
+// run must leave the real archive alone. The build-failure rows took retention slots
+// before this rule, so the run deleted the only real backup.
+func TestBackupService_RetentionKeepsArchivesOverBuildFailures(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads the document regardless of its permissions")
+	}
+
+	svc := newBackupService(t, 2)
+	ctx := context.Background()
+
+	first, err := svc.CreateBackup(ctx, domain.BackupTriggerCLI)
+	if err != nil {
+		t.Fatalf("first CreateBackup() error: %v", err)
+	}
+	time.Sleep(1100 * time.Millisecond) // Distinct created_at seconds keep the order deterministic.
+
+	// Two runs whose archive build fails: an unreadable document aborts the build and the
+	// deferred cleanup removes the partial file, so each row records a failure without an
+	// archive. They are newer than the real archive, which is what makes them dangerous.
+	docPath := filepath.Join(svc.dataDir, "documents", "invoice.pdf")
+	if err := os.MkdirAll(filepath.Dir(docPath), 0o755); err != nil {
+		t.Fatalf("MkdirAll() error: %v", err)
+	}
+	if err := os.WriteFile(docPath, []byte("fake-pdf"), 0o644); err != nil {
+		t.Fatalf("WriteFile() error: %v", err)
+	}
+	if err := os.Chmod(docPath, 0o000); err != nil {
+		t.Fatalf("Chmod() error: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(docPath, 0o600) })
+
+	for i := 1; i <= 2; i++ {
+		record, err := svc.CreateBackup(ctx, domain.BackupTriggerCLI)
+		if err == nil {
+			t.Fatalf("failing run #%d = nil error, want the unreadable document to abort it", i)
+		}
+		if record == nil {
+			t.Fatalf("failing run #%d record = nil, want the failed record", i)
+		}
+		if record.SizeBytes != 0 {
+			t.Errorf("failing run #%d SizeBytes = %d, want 0 for an archive that was never built", i, record.SizeBytes)
+		}
+	}
+	if err := os.Chmod(docPath, 0o600); err != nil {
+		t.Fatalf("Chmod() error: %v", err)
+	}
+	time.Sleep(1100 * time.Millisecond)
+
+	newest, err := svc.CreateBackup(ctx, domain.BackupTriggerCLI)
+	if err != nil {
+		t.Fatalf("successful CreateBackup() error: %v", err)
+	}
+
+	// Both failed rows hold no archive and are pruned, so the window of 2 covers the two
+	// completed archives. The two newest completed archives are the ones that survive:
+	// the failed rows sit between them in the history, and a run that pushed a real
+	// backup out would leave only the newest file here.
+	want := []string{
+		filepath.Join(svc.cfg.Destination, first.Filename),
+		filepath.Join(svc.cfg.Destination, newest.Filename),
+	}
+	slices.Sort(want)
+	if got := archivesIn(t, svc.cfg.Destination); !slices.Equal(got, want) {
+		t.Errorf("archives = %v, want %v", got, want)
+	}
+
+	records := listRecords(t, svc)
+	if len(records) != 2 {
+		t.Fatalf("records = %d, want the 2 completed ones after the failed rows are pruned", len(records))
+	}
+	if records[0].ID != newest.ID || records[1].ID != first.ID {
+		t.Errorf("records = %d, %d, want the completed %d, %d", records[0].ID, records[1].ID, newest.ID, first.ID)
+	}
+}
+
+// TestBackupService_RetentionPrunesFailedRemoteOnlyRows covers a failed upload in the
+// serve S3 layout: the staged archive never became an object and is removed at the end
+// of the run, so the record has nothing to protect and must not take a retention slot.
+func TestBackupService_RetentionPrunesFailedRemoteOnlyRows(t *testing.T) {
+	stageDir := filepath.Join(t.TempDir(), "stage")
+	if err := os.MkdirAll(stageDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll() error: %v", err)
+	}
+	uploadErr := errors.New("bucket unreachable")
+	remote := &stagingRemoteStorage{dir: stageDir}
+	remote.uploadErr = uploadErr
+	svc := newBackupServiceWithStorage(t, 2, filepath.Join(t.TempDir(), "backups"), remote)
+	ctx := context.Background()
+
+	var failed []*domain.BackupRecord
+	for i := 1; i <= 2; i++ {
+		record, err := svc.CreateBackup(ctx, domain.BackupTriggerCLI)
+		if !errors.Is(err, uploadErr) {
+			t.Fatalf("failing run #%d error = %v, want it to wrap %v", i, err, uploadErr)
+		}
+		if record.Destination != remoteOnlyDestinationLabel {
+			t.Fatalf("failing run #%d Destination = %q, want %q", i, record.Destination, remoteOnlyDestinationLabel)
+		}
+		// Nobody can reach a staged archive whose upload failed, so it must not stay in
+		// the temp dir.
+		if _, statErr := os.Stat(filepath.Join(stageDir, record.Filename)); !os.IsNotExist(statErr) {
+			t.Fatalf("failing run #%d left the staged archive behind, stat error = %v", i, statErr)
+		}
+		failed = append(failed, record)
+		time.Sleep(1100 * time.Millisecond) // Distinct created_at seconds keep the order deterministic.
+	}
+
+	// The bucket holds no object for the failed rows, so their storage delete fails and
+	// that has to stay best effort: the rows are pruned and the run still succeeds.
+	remote.deleteErr = errors.New("no such object")
+	remote.uploadErr = nil
+	newest, err := svc.CreateBackup(ctx, domain.BackupTriggerCLI)
+	if err != nil {
+		t.Fatalf("successful CreateBackup() error: %v, want the prune to stay best effort", err)
+	}
+
+	records := listRecords(t, svc)
+	if len(records) != 1 {
+		t.Fatalf("records = %d, want only the completed run after the pruning", len(records))
+	}
+	if records[0].ID != newest.ID {
+		t.Errorf("surviving record ID = %d, want the newest %d", records[0].ID, newest.ID)
+	}
+	for _, r := range failed {
+		if !slices.Contains(remote.deletes, r.Filename) {
+			t.Errorf("remote deletes = %v, want an attempt for the pruned %s", remote.deletes, r.Filename)
+		}
+	}
+	if entries, readErr := os.ReadDir(stageDir); readErr != nil {
+		t.Fatalf("ReadDir() error: %v", readErr)
+	} else if len(entries) != 0 {
+		t.Errorf("staged entries = %v, want none left in the stage dir", entries)
+	}
+}
+
+// TestBackupService_RetentionKeepsCompletedRemoteOnlyRows covers the serve S3 layout on
+// the happy path: the bucket holds the archive, so a completed record must hold a
+// retention slot and the oldest object is the one that ages out.
+func TestBackupService_RetentionKeepsCompletedRemoteOnlyRows(t *testing.T) {
+	stageDir := filepath.Join(t.TempDir(), "stage")
+	if err := os.MkdirAll(stageDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll() error: %v", err)
+	}
+	remote := &stagingRemoteStorage{dir: stageDir}
+	svc := newBackupServiceWithStorage(t, 2, filepath.Join(t.TempDir(), "backups"), remote)
+	ctx := context.Background()
+
+	var runs []*domain.BackupRecord
+	for i := 1; i <= 3; i++ {
+		record, err := svc.CreateBackup(ctx, domain.BackupTriggerCLI)
+		if err != nil {
+			t.Fatalf("CreateBackup() #%d error: %v", i, err)
+		}
+		runs = append(runs, record)
+		time.Sleep(1100 * time.Millisecond) // Distinct created_at seconds keep the order deterministic.
+	}
+
+	records := listRecords(t, svc)
+	if len(records) != 2 {
+		t.Fatalf("records = %d, want the 2 newest completed runs", len(records))
+	}
+	if records[0].ID != runs[2].ID || records[1].ID != runs[1].ID {
+		t.Errorf("records = %d, %d, want the newest two %d, %d", records[0].ID, records[1].ID, runs[2].ID, runs[1].ID)
+	}
+	if _, ok := remote.objects[runs[0].Filename]; ok {
+		t.Errorf("object %q still in the bucket, want the oldest one removed", runs[0].Filename)
+	}
+	if len(remote.objects) != 2 {
+		t.Errorf("bucket objects = %d, want 2", len(remote.objects))
+	}
+	if !slices.Contains(remote.deletes, runs[0].Filename) {
+		t.Errorf("remote deletes = %v, want %s", remote.deletes, runs[0].Filename)
+	}
+}
+
+// TestBackupService_RetentionPrunesRecordWhoseArchiveDisappeared covers a failed upload
+// whose kept archive was removed later: the row still describes a file that is gone, so
+// it must not hold a slot that a real archive needs.
+func TestBackupService_RetentionPrunesRecordWhoseArchiveDisappeared(t *testing.T) {
+	destDir := filepath.Join(t.TempDir(), "backups")
+	uploadErr := errors.New("bucket unreachable")
+	remote := &fakeRemoteStorage{}
+	svc := newBackupServiceWithStorage(t, 2, destDir, NewLocalAndRemoteStorage(destDir, remote))
+	ctx := context.Background()
+
+	older, err := svc.CreateBackup(ctx, domain.BackupTriggerCLI)
+	if err != nil {
+		t.Fatalf("first CreateBackup() error: %v", err)
+	}
+	time.Sleep(1100 * time.Millisecond)
+	newer, err := svc.CreateBackup(ctx, domain.BackupTriggerCLI)
+	if err != nil {
+		t.Fatalf("second CreateBackup() error: %v", err)
+	}
+	time.Sleep(1100 * time.Millisecond)
+
+	// A failed upload keeps its complete local archive; remove the file afterwards while
+	// the record stays, as a manual cleanup of the destination would.
+	remote.uploadErr = uploadErr
+	failedRun, err := svc.CreateBackup(ctx, domain.BackupTriggerCLI)
+	if !errors.Is(err, uploadErr) {
+		t.Fatalf("failing CreateBackup() error = %v, want it to wrap %v", err, uploadErr)
+	}
+	failedPath := filepath.Join(destDir, failedRun.Filename)
+	if _, statErr := os.Stat(failedPath); statErr != nil {
+		t.Fatalf("failed upload must keep its archive: %v", statErr)
+	}
+	if err := os.Remove(failedPath); err != nil {
+		t.Fatalf("Remove() error: %v", err)
+	}
+
+	if err := svc.applyRetention(ctx); err != nil {
+		t.Fatalf("applyRetention() error: %v", err)
+	}
+
+	// The vanished row is pruned and the window of 2 holds both real archives. A row that
+	// still took a slot would have pushed the older completed archive out.
+	records := listRecords(t, svc)
+	if len(records) != 2 {
+		t.Fatalf("records = %d, want the 2 completed ones after the pruning", len(records))
+	}
+	if records[0].ID != newer.ID || records[1].ID != older.ID {
+		t.Errorf("records = %d, %d, want %d, %d", records[0].ID, records[1].ID, newer.ID, older.ID)
+	}
+	if got := archivesIn(t, destDir); len(got) != 2 {
+		t.Errorf("archives = %v, want both completed archives kept", got)
+	}
+}
+
+// TestUploadErrorIs pins the sentinel match to the sentinel itself. A target that wraps
+// the sentinel describes a different failure and must not be reported as a failed upload.
+func TestUploadErrorIs(t *testing.T) {
+	cause := errors.New("bucket unreachable")
+	uploadErr := &UploadError{Err: cause}
+
+	if !errors.Is(uploadErr, domain.ErrBackupUploadFailed) {
+		t.Error("errors.Is(uploadErr, domain.ErrBackupUploadFailed) = false, want true")
+	}
+	wrapped := fmt.Errorf("creating backup: %w", domain.ErrBackupUploadFailed)
+	if errors.Is(uploadErr, wrapped) {
+		t.Error("errors.Is(uploadErr, a target wrapping the sentinel) = true, want false")
+	}
+	if !errors.Is(uploadErr, cause) {
+		t.Error("errors.Is(uploadErr, cause) = false, want the unwrap chain to expose the cause")
+	}
+}
+
+func TestRecordHasArchive(t *testing.T) {
+	dir := t.TempDir()
+	archive := filepath.Join(dir, "zfaktury-backup-2026-01-02T03-04-05.tar.gz")
+	if err := os.WriteFile(archive, []byte("archive"), 0o644); err != nil {
+		t.Fatalf("WriteFile() error: %v", err)
+	}
+	filename := filepath.Base(archive)
+
+	tests := []struct {
+		name   string
+		record domain.BackupRecord
+		want   bool
+	}{
+		{
+			name:   "completed local record",
+			record: domain.BackupRecord{Filename: filename, Status: domain.BackupStatusCompleted, Destination: dir},
+			want:   true,
+		},
+		{
+			name:   "completed remote-only record",
+			record: domain.BackupRecord{Filename: filename, Status: domain.BackupStatusCompleted, Destination: remoteOnlyDestinationLabel},
+			want:   true,
+		},
+		{
+			name:   "failed upload that kept its local archive",
+			record: domain.BackupRecord{Filename: filename, Status: domain.BackupStatusFailed, Destination: dir},
+			want:   true,
+		},
+		{
+			name:   "failed build without an archive",
+			record: domain.BackupRecord{Filename: "zfaktury-backup-2026-01-02T03-04-06.tar.gz", Status: domain.BackupStatusFailed, Destination: dir},
+			want:   false,
+		},
+		{
+			name:   "failed remote-only run",
+			record: domain.BackupRecord{Filename: filename, Status: domain.BackupStatusFailed, Destination: remoteOnlyDestinationLabel},
+			want:   false,
+		},
+		{
+			name:   "failed record without a destination",
+			record: domain.BackupRecord{Filename: filename, Status: domain.BackupStatusFailed},
+			want:   false,
+		},
+		{
+			name:   "unfinished run is kept",
+			record: domain.BackupRecord{Filename: filename, Status: domain.BackupStatusRunning, Destination: dir},
+			want:   true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := recordHasArchive(tt.record); got != tt.want {
+				t.Errorf("recordHasArchive(%+v) = %v, want %v", tt.record, got, tt.want)
+			}
+		})
+	}
+}
+
 // stagingRemoteStorage uploads through the fake remote and drops the local archive
 // after a successful upload, like S3Storage does. Tests use it so the keepLocal=false
 // path runs without a live bucket.
@@ -857,6 +1166,26 @@ func TestBackupService_CreateBackup_RemovesStagedArchiveForRemoteOnlyStorage(t *
 	if _, statErr := os.Stat(upload.localPath); !os.IsNotExist(statErr) {
 		t.Errorf("staged archive must be removed after a successful upload, stat error = %v", statErr)
 	}
+}
+
+// archivesIn lists the backup archives held by dir.
+func archivesIn(t *testing.T, dir string) []string {
+	t.Helper()
+	archives, err := filepath.Glob(filepath.Join(dir, "zfaktury-backup-*.tar.gz"))
+	if err != nil {
+		t.Fatalf("Glob() error: %v", err)
+	}
+	return archives
+}
+
+// listRecords returns the backup history as the service reports it.
+func listRecords(t *testing.T, svc *BackupService) []domain.BackupRecord {
+	t.Helper()
+	records, err := svc.ListBackups(context.Background())
+	if err != nil {
+		t.Fatalf("ListBackups() error: %v", err)
+	}
+	return records
 }
 
 // readFile fails the test when path cannot be read.

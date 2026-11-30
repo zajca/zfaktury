@@ -2,8 +2,10 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"strings"
 
@@ -16,6 +18,16 @@ import (
 type S3Storage struct {
 	client *minio.Client
 	bucket string
+	// prefix is the normalised object key prefix; the zero value is the bucket root.
+	prefix config.ObjectPrefix
+}
+
+// keyFor returns the bucket key of an archive name. Upload, download and delete all
+// address the bucket through it, so a configured prefix cannot leave an operation
+// behind at the bucket root: an object written under <prefix>/<name> and deleted under
+// <name> would never be removed by retention.
+func (s *S3Storage) keyFor(name string) string {
+	return s.prefix.Key(name)
 }
 
 // parseS3Endpoint normalizes a configured S3 endpoint into the host[:port] form the
@@ -51,6 +63,13 @@ func parseS3Endpoint(raw string, useSSL bool) (endpoint string, secure bool, err
 
 // NewS3Storage creates an S3Storage, verifies the bucket exists, and returns it.
 func NewS3Storage(cfg config.S3Config) (*S3Storage, error) {
+	// The prefix is normalised once, here, so every key operation of this storage uses
+	// the same value and a bad prefix fails before any network call.
+	prefix, err := cfg.ObjectPrefix()
+	if err != nil {
+		return nil, fmt.Errorf("creating S3 client: %w", err)
+	}
+
 	endpoint, secure, err := parseS3Endpoint(cfg.Endpoint, cfg.UseSSL)
 	if err != nil {
 		return nil, fmt.Errorf("creating S3 client: %w", err)
@@ -76,6 +95,7 @@ func NewS3Storage(cfg config.S3Config) (*S3Storage, error) {
 	return &S3Storage{
 		client: client,
 		bucket: cfg.Bucket,
+		prefix: prefix,
 	}, nil
 }
 
@@ -87,7 +107,7 @@ func (s *S3Storage) staging() archiveTarget {
 
 // Upload puts the local archive file into S3.
 func (s *S3Storage) Upload(ctx context.Context, localPath, filename string) error {
-	_, err := s.client.FPutObject(ctx, s.bucket, filename, localPath, minio.PutObjectOptions{
+	_, err := s.client.FPutObject(ctx, s.bucket, s.keyFor(filename), localPath, minio.PutObjectOptions{
 		ContentType: "application/gzip",
 	})
 	if err != nil {
@@ -98,7 +118,7 @@ func (s *S3Storage) Upload(ctx context.Context, localPath, filename string) erro
 
 // Download returns a reader for the S3 object and its size.
 func (s *S3Storage) Download(ctx context.Context, filename string) (io.ReadCloser, int64, error) {
-	obj, err := s.client.GetObject(ctx, s.bucket, filename, minio.GetObjectOptions{})
+	obj, err := s.client.GetObject(ctx, s.bucket, s.keyFor(filename), minio.GetObjectOptions{})
 	if err != nil {
 		return nil, 0, fmt.Errorf("getting S3 object: %w", err)
 	}
@@ -112,11 +132,37 @@ func (s *S3Storage) Download(ctx context.Context, filename string) (io.ReadClose
 	return obj, info.Size, nil
 }
 
-// Delete removes the object from S3. Missing objects are silently ignored.
+// Delete removes the object from S3 and reports a key without an object as
+// ErrArchiveNotFound.
+//
+// The object is checked with a HEAD first because S3 answers DeleteObject for a key
+// that does not exist with 204, exactly as it answers a delete that removed the object.
+// Without the check a delete of a key the archive is not stored under would look like a
+// success: a pre-prefix object at the bucket root, or one moved by hand, would stay in
+// the bucket while the caller dropped its record and logged a deletion that never
+// happened.
 func (s *S3Storage) Delete(ctx context.Context, filename string) error {
-	err := s.client.RemoveObject(ctx, s.bucket, filename, minio.RemoveObjectOptions{})
-	if err != nil {
-		return fmt.Errorf("deleting S3 object: %w", err)
+	key := s.keyFor(filename)
+	if _, err := s.client.StatObject(ctx, s.bucket, key, minio.StatObjectOptions{}); err != nil {
+		if isS3NotFound(err) {
+			return fmt.Errorf("deleting S3 object %q: %w", key, ErrArchiveNotFound)
+		}
+		return fmt.Errorf("checking S3 object %q before deleting: %w", key, err)
+	}
+
+	if err := s.client.RemoveObject(ctx, s.bucket, key, minio.RemoveObjectOptions{}); err != nil {
+		return fmt.Errorf("deleting S3 object %q: %w", key, err)
 	}
 	return nil
+}
+
+// isS3NotFound reports whether err is the bucket's way of saying the key holds no
+// object. A missing key answers NoSuchKey, and a 404 without a decodable body falls back
+// to the same meaning through its status code.
+func isS3NotFound(err error) bool {
+	var resp minio.ErrorResponse
+	if errors.As(err, &resp) {
+		return resp.Code == "NoSuchKey" || resp.StatusCode == http.StatusNotFound
+	}
+	return false
 }

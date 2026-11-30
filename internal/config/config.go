@@ -1,12 +1,14 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/BurntSushi/toml"
 )
@@ -43,6 +45,7 @@ const configTemplate = `# ZFaktury configuration
 # endpoint = ""                 # e.g. "s3.amazonaws.com" or "https://s3.eu-central-003.backblazeb2.com" (a scheme sets use_ssl)
 # region = ""                   # e.g. "eu-central-1"
 # bucket = ""                   # Bucket name
+# prefix = ""                   # Object key prefix, e.g. "zfaktury" (empty = bucket root)
 # access_key = ""
 # secret_key = ""
 # use_ssl = true                # Ignored when the endpoint carries a scheme
@@ -128,9 +131,68 @@ type S3Config struct {
 	Endpoint  string `toml:"endpoint"`
 	Region    string `toml:"region"`
 	Bucket    string `toml:"bucket"`
+	Prefix    string `toml:"prefix"`
 	AccessKey string `toml:"access_key"`
 	SecretKey string `toml:"secret_key"`
 	UseSSL    bool   `toml:"use_ssl"`
+}
+
+// ObjectPrefix is a normalised object key prefix of a bucket. The zero value is the
+// bucket root, so a configuration without a prefix keeps writing bare archive names.
+type ObjectPrefix string
+
+// ParseObjectPrefix normalises a configured [backup.s3] prefix: leading and trailing
+// slashes are trimmed and a value that is empty afterwards means the bucket root. A
+// prefix is a path inside the bucket, so everything that could escape it or break the
+// key is refused rather than rewritten: a backslash, any whitespace (a leading or
+// trailing space included), a control character, a ".." and a "." path element, and an
+// empty path element.
+//
+// All key operations read the prefix through this function, so a CLI backup and a
+// serve backup address the same object.
+func ParseObjectPrefix(raw string) (ObjectPrefix, error) {
+	prefix := strings.Trim(raw, "/")
+	if prefix == "" {
+		return "", nil
+	}
+	if strings.ContainsRune(prefix, '\\') {
+		return "", fmt.Errorf("backup.s3.prefix %q must not contain a backslash", raw)
+	}
+	if strings.ContainsFunc(prefix, unicode.IsSpace) {
+		return "", fmt.Errorf("backup.s3.prefix %q must not contain whitespace", raw)
+	}
+	if strings.ContainsFunc(prefix, unicode.IsControl) {
+		return "", fmt.Errorf("backup.s3.prefix %q must not contain a control character", raw)
+	}
+	if strings.Contains(prefix, "..") {
+		return "", fmt.Errorf("backup.s3.prefix %q must not contain %q", raw, "..")
+	}
+	// A "." element would not escape the prefix on S3, which stores the key literally,
+	// but it is the shape of a relative path: two configuration values then address two
+	// different keys for the same archive name.
+	for _, element := range strings.Split(prefix, "/") {
+		if element == "." {
+			return "", fmt.Errorf("backup.s3.prefix %q must not contain a %q path element", raw, ".")
+		}
+	}
+	if strings.Contains(prefix, "//") {
+		return "", fmt.Errorf("backup.s3.prefix %q must not contain an empty path element", raw)
+	}
+	return ObjectPrefix(prefix), nil
+}
+
+// Key returns the bucket key an object named name is stored under: <prefix>/<name>,
+// or the bare name when the prefix is the bucket root.
+func (p ObjectPrefix) Key(name string) string {
+	if p == "" {
+		return name
+	}
+	return string(p) + "/" + name
+}
+
+// ObjectPrefix returns the normalised object key prefix of this configuration.
+func (c *S3Config) ObjectPrefix() (ObjectPrefix, error) {
+	return ParseObjectPrefix(c.Prefix)
 }
 
 // IsConfigured returns true when both Endpoint and Bucket are non-empty.
@@ -138,14 +200,23 @@ func (c *S3Config) IsConfigured() bool {
 	return c.Endpoint != "" && c.Bucket != ""
 }
 
-// Validate reports a half-filled [backup.s3] section. Setting only one of endpoint
-// and bucket would otherwise run a silent local-only backup on every path that asks
-// IsConfigured, so both fields are named in the error instead.
+// Validate reports a half-filled [backup.s3] section and an unusable prefix. Setting
+// only one of endpoint and bucket would otherwise run a silent local-only backup on
+// every path that asks IsConfigured, so both fields are named in the error instead.
+// An invalid prefix is refused here as well: an object written under one key and
+// deleted under another would never be cleaned up.
 func (c *S3Config) Validate() error {
-	if (c.Endpoint == "") == (c.Bucket == "") {
+	var errs []string
+	if (c.Endpoint == "") != (c.Bucket == "") {
+		errs = append(errs, fmt.Sprintf("backup.s3.endpoint and backup.s3.bucket must both be set, got endpoint %q and bucket %q", c.Endpoint, c.Bucket))
+	}
+	if _, err := c.ObjectPrefix(); err != nil {
+		errs = append(errs, err.Error())
+	}
+	if len(errs) == 0 {
 		return nil
 	}
-	return fmt.Errorf("backup.s3.endpoint and backup.s3.bucket must both be set, got endpoint %q and bucket %q", c.Endpoint, c.Bucket)
+	return errors.New(strings.Join(errs, "; "))
 }
 
 // LogConfig holds logging settings.

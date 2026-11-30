@@ -380,7 +380,7 @@ func wireRouter(cfg *config.Config, db *sql.DB) (*chi.Mux, error) {
 			slog.Error("initializing S3 backup storage", "error", err)
 		} else {
 			backupStorage = s3Storage
-			slog.Info("backup storage configured", "type", "s3", "endpoint", cfg.Backup.S3.Endpoint, "bucket", cfg.Backup.S3.Bucket)
+			slog.Info("backup storage configured", "type", "s3", "endpoint", cfg.Backup.S3.Endpoint, "bucket", cfg.Backup.S3.Bucket, "prefix", cfg.Backup.S3.Prefix)
 		}
 	}
 	if backupStorage == nil {

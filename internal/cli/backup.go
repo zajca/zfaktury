@@ -64,6 +64,14 @@ func runBackupWith(cfgPath string, newRemote backupStorageFactory) error {
 		return fmt.Errorf("validating backup configuration: %w", err)
 	}
 
+	// The object key prefix is normalised here once and handed to the storage the same
+	// way serve hands it over, so the Upload line reports the key the archive really
+	// sits under, prefix included.
+	s3Prefix, err := cfg.Backup.S3.ObjectPrefix()
+	if err != nil {
+		return fmt.Errorf("validating backup configuration: %w", err)
+	}
+
 	db, err := database.New(cfg)
 	if err != nil {
 		return fmt.Errorf("opening database: %w", err)
@@ -107,7 +115,7 @@ func runBackupWith(cfgPath string, newRemote backupStorageFactory) error {
 	fmt.Printf("\nBackup completed successfully!\n")
 	fmt.Printf("  File:     %s\n", filepath.Join(destDir, record.Filename))
 	if cfg.Backup.S3.IsConfigured() {
-		fmt.Printf("  Upload:   s3://%s/%s\n", cfg.Backup.S3.Bucket, record.Filename)
+		fmt.Printf("  Upload:   s3://%s/%s\n", cfg.Backup.S3.Bucket, s3Prefix.Key(record.Filename))
 	}
 	fmt.Printf("  Size:     %s\n", formatBytes(record.SizeBytes))
 	fmt.Printf("  Files:    %d\n", record.FileCount)

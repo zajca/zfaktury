@@ -17,6 +17,9 @@ func (c *Config) Validate() error {
 	if c.OCR.Provider != "" && c.OCR.APIKey == "" {
 		errs = append(errs, "ocr.api_key is required when ocr.provider is set")
 	}
+	if err := c.Backup.S3.Validate(); err != nil {
+		errs = append(errs, err.Error())
+	}
 	if len(errs) > 0 {
 		return fmt.Errorf("config validation failed:\n  - %s", strings.Join(errs, "\n  - "))
 	}

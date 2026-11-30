@@ -40,12 +40,12 @@ const configTemplate = `# ZFaktury configuration
 # schedule = ""                 # Cron expression, e.g. "0 2 * * *"
 # retention_count = 10          # Keep last N backups, 0 = keep all
 # [backup.s3]                   # S3-compatible storage (AWS S3, MinIO, Backblaze B2, Cloudflare R2)
-# endpoint = ""                 # e.g. "s3.amazonaws.com" or "minio.example.com:9000"
+# endpoint = ""                 # e.g. "s3.amazonaws.com" or "https://s3.eu-central-003.backblazeb2.com" (a scheme sets use_ssl)
 # region = ""                   # e.g. "eu-central-1"
 # bucket = ""                   # Bucket name
 # access_key = ""
 # secret_key = ""
-# use_ssl = true
+# use_ssl = true                # Ignored when the endpoint carries a scheme
 
 # [ocr]
 # provider = ""
@@ -136,6 +136,16 @@ type S3Config struct {
 // IsConfigured returns true when both Endpoint and Bucket are non-empty.
 func (c *S3Config) IsConfigured() bool {
 	return c.Endpoint != "" && c.Bucket != ""
+}
+
+// Validate reports a half-filled [backup.s3] section. Setting only one of endpoint
+// and bucket would otherwise run a silent local-only backup on every path that asks
+// IsConfigured, so both fields are named in the error instead.
+func (c *S3Config) Validate() error {
+	if (c.Endpoint == "") == (c.Bucket == "") {
+		return nil
+	}
+	return fmt.Errorf("backup.s3.endpoint and backup.s3.bucket must both be set, got endpoint %q and bucket %q", c.Endpoint, c.Bucket)
 }
 
 // LogConfig holds logging settings.

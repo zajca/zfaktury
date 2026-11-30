@@ -24,6 +24,11 @@ func (s *LocalStorage) Upload(_ context.Context, _, _ string) error {
 	return nil
 }
 
+// staging builds the archive directly in the destination directory and keeps it.
+func (s *LocalStorage) staging() archiveTarget {
+	return archiveTarget{dir: s.destDir, label: s.destDir, keepLocal: true}
+}
+
 // Download opens the archive file and returns a reader with its size.
 func (s *LocalStorage) Download(_ context.Context, filename string) (io.ReadCloser, int64, error) {
 	path := filepath.Join(s.destDir, filename)

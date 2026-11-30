@@ -105,3 +105,61 @@ func TestValidate_MultipleErrors(t *testing.T) {
 		t.Fatalf("missing OCR error in: %s", msg)
 	}
 }
+
+func TestS3ConfigValidate(t *testing.T) {
+	valid := []struct {
+		name string
+		s3   S3Config
+	}{
+		{"unconfigured", S3Config{}},
+		{"complete", S3Config{Endpoint: "s3.example.test", Bucket: "test-bucket"}},
+	}
+	for _, tt := range valid {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := tt.s3.Validate(); err != nil {
+				t.Errorf("Validate() error = %v, want nil", err)
+			}
+		})
+	}
+
+	// A half-filled [backup.s3] would otherwise run a silent local-only backup.
+	halfFilled := []struct {
+		name string
+		s3   S3Config
+	}{
+		{"endpoint without bucket", S3Config{Endpoint: "s3.example.test"}},
+		{"bucket without endpoint", S3Config{Bucket: "test-bucket"}},
+	}
+	for _, tt := range halfFilled {
+		t.Run(tt.name, func(t *testing.T) {
+			err := tt.s3.Validate()
+			if err == nil {
+				t.Fatal("Validate() = nil, want a validation error")
+			}
+			for _, field := range []string{"backup.s3.endpoint", "backup.s3.bucket"} {
+				if !strings.Contains(err.Error(), field) {
+					t.Errorf("Validate() = %q, want it to name %s", err, field)
+				}
+			}
+			if tt.s3.IsConfigured() {
+				t.Error("IsConfigured() = true, want false for a half-filled section")
+			}
+		})
+	}
+}
+
+func TestValidate_HalfFilledS3Config(t *testing.T) {
+	// serve rejects the configuration through Config.Validate.
+	cfg := validConfig()
+	cfg.Backup.S3.Endpoint = "s3.example.test"
+
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("Validate() = nil, want the half-filled [backup.s3] rejected")
+	}
+	for _, field := range []string{"backup.s3.endpoint", "backup.s3.bucket"} {
+		if !strings.Contains(err.Error(), field) {
+			t.Errorf("Validate() = %q, want it to name %s", err, field)
+		}
+	}
+}

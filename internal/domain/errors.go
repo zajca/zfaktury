@@ -73,4 +73,12 @@ var (
 	// Reminder errors
 	ErrInvoiceNotOverdue = errors.New("invoice is not overdue")
 	ErrNoCustomerEmail   = errors.New("customer has no email address")
+
+	// Backup errors
+	//
+	// ErrBackupUploadFailed means a complete backup archive could not be uploaded to
+	// the remote storage. A run that keeps a local copy leaves the archive on disk for
+	// a retry, so callers report it as kept instead of as a lost backup; a remote-only
+	// run has no copy left and reports the archive as not kept.
+	ErrBackupUploadFailed = errors.New("backup upload failed")
 )

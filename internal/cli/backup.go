@@ -121,7 +121,7 @@ func resolveBackupStorage(s3 config.S3Config, destDir string, newRemote backupSt
 
 	remote, err := newRemote(s3)
 	if err != nil {
-		return nil, fmt.Errorf("initialising S3 backup storage: %w", err)
+		return nil, fmt.Errorf("initializing S3 backup storage: %w", err)
 	}
 	return service.NewLocalAndRemoteStorage(destDir, remote), nil
 }

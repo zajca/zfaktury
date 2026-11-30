@@ -18,7 +18,7 @@ type S3Storage struct {
 	bucket string
 }
 
-// parseS3Endpoint normalises a configured S3 endpoint into the host[:port] form the
+// parseS3Endpoint normalizes a configured S3 endpoint into the host[:port] form the
 // minio client expects and decides whether the connection uses TLS.
 //
 // A leading "https://" or "http://" is stripped and wins over useSSL, so an

@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -609,6 +610,10 @@ func TestBackupService_CreateBackup_UploadsAndKeepsLocalArchive(t *testing.T) {
 	if got := remote.uploads[0]; got.localPath != archivePath || got.filename != record.Filename {
 		t.Errorf("upload = %+v, want {localPath: %q, filename: %q}", got, archivePath, record.Filename)
 	}
+	if !bytes.Equal(remote.uploads[0].content, readFile(t, archivePath)) {
+		t.Errorf("uploaded %d bytes, want the %d bytes of the archive on disk", len(remote.uploads[0].content), len(readFile(t, archivePath)))
+	}
+	assertCompleteArchive(t, archivePath)
 }
 
 func TestBackupService_CreateBackup_UploadFailureKeepsArchiveAndRecord(t *testing.T) {
@@ -634,10 +639,15 @@ func TestBackupService_CreateBackup_UploadFailureKeepsArchiveAndRecord(t *testin
 	if !strings.Contains(record.ErrorMessage, uploadErr.Error()) {
 		t.Errorf("ErrorMessage = %q, want it to mention %q", record.ErrorMessage, uploadErr)
 	}
+	if !errors.Is(err, domain.ErrBackupUploadFailed) {
+		t.Errorf("error = %v, want it to match domain.ErrBackupUploadFailed", err)
+	}
 
-	if _, statErr := os.Stat(filepath.Join(destDir, record.Filename)); statErr != nil {
+	archivePath := filepath.Join(destDir, record.Filename)
+	if _, statErr := os.Stat(archivePath); statErr != nil {
 		t.Errorf("archive must stay on disk after a failed upload: %v", statErr)
 	}
+	assertCompleteArchive(t, archivePath)
 
 	stored, err := svc.GetBackup(ctx, record.ID)
 	if err != nil {
@@ -694,5 +704,221 @@ func TestBackupService_RetentionKeepsRecordWhenArchiveDeleteFails(t *testing.T) 
 	}
 	if !slices.Contains(remote.deletes, first.Filename) {
 		t.Errorf("remote deletes = %v, want the kept record's archive %s", remote.deletes, first.Filename)
+	}
+}
+
+func TestBackupService_CreateBackup_BuildFailureLeavesNoArchive(t *testing.T) {
+	svc := newBackupService(t, 10)
+	ctx := context.Background()
+
+	// An unreadable document aborts the archive build halfway through, the case in
+	// which the run must not leave a truncated archive behind.
+	docsDir := filepath.Join(svc.dataDir, "documents")
+	if err := os.MkdirAll(docsDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll() error: %v", err)
+	}
+	docPath := filepath.Join(docsDir, "invoice.pdf")
+	if err := os.WriteFile(docPath, []byte("fake-pdf"), 0o644); err != nil {
+		t.Fatalf("WriteFile() error: %v", err)
+	}
+	if err := os.Chmod(docPath, 0o000); err != nil {
+		t.Fatalf("Chmod() error: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(docPath, 0o600) })
+	if os.Geteuid() == 0 {
+		t.Skip("root reads the document regardless of its permissions")
+	}
+
+	record, err := svc.CreateBackup(ctx, domain.BackupTriggerCLI)
+	if err == nil {
+		t.Fatal("CreateBackup() = nil error, want the unreadable document to fail the run")
+	}
+	if !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("error = %v, want a permission failure", err)
+	}
+	if errors.Is(err, domain.ErrBackupUploadFailed) {
+		t.Errorf("error = %v, want a build failure that is not reported as a failed upload", err)
+	}
+	if record == nil {
+		t.Fatal("CreateBackup() record = nil, want the failed record")
+	}
+	if record.Status != domain.BackupStatusFailed {
+		t.Errorf("Status = %q, want %q", record.Status, domain.BackupStatusFailed)
+	}
+	if record.SizeBytes != 0 {
+		t.Errorf("SizeBytes = %d, want 0 for an archive that was never built", record.SizeBytes)
+	}
+
+	archives, err := filepath.Glob(filepath.Join(svc.cfg.Destination, "zfaktury-backup-*.tar.gz"))
+	if err != nil {
+		t.Fatalf("Glob() error: %v", err)
+	}
+	if len(archives) != 0 {
+		t.Errorf("archives = %v, want none: a partial archive must be removed", archives)
+	}
+	if _, statErr := os.Stat(filepath.Join(svc.cfg.Destination, "backup-temp.db")); !os.IsNotExist(statErr) {
+		t.Errorf("backup-temp.db must be removed, stat error = %v", statErr)
+	}
+}
+
+func TestBackupService_RetentionPrunesFailedUploads(t *testing.T) {
+	destDir := filepath.Join(t.TempDir(), "backups")
+	uploadErr := errors.New("bucket unreachable")
+	remote := &fakeRemoteStorage{uploadErr: uploadErr}
+	svc := newBackupServiceWithStorage(t, 1, destDir, NewLocalAndRemoteStorage(destDir, remote))
+	ctx := context.Background()
+
+	// Three runs whose upload fails, each of them keeping its complete local archive.
+	for i := 1; i <= 3; i++ {
+		if _, err := svc.CreateBackup(ctx, domain.BackupTriggerCLI); !errors.Is(err, uploadErr) {
+			t.Fatalf("CreateBackup() #%d error = %v, want it to wrap %v", i, err, uploadErr)
+		}
+		time.Sleep(1100 * time.Millisecond) // Distinct created_at seconds keep the order deterministic.
+	}
+
+	// The next successful run applies retention over every record whose archive can
+	// exist on disk, including the three failed uploads.
+	remote.uploadErr = nil
+	newest, err := svc.CreateBackup(ctx, domain.BackupTriggerCLI)
+	if err != nil {
+		t.Fatalf("successful CreateBackup() error: %v", err)
+	}
+
+	archives, err := filepath.Glob(filepath.Join(destDir, "zfaktury-backup-*.tar.gz"))
+	if err != nil {
+		t.Fatalf("Glob() error: %v", err)
+	}
+	if len(archives) != 1 {
+		t.Fatalf("archives = %v, want exactly one after retention", archives)
+	}
+	if got := filepath.Base(archives[0]); got != newest.Filename {
+		t.Errorf("surviving archive = %q, want the newest %q", got, newest.Filename)
+	}
+
+	records, err := svc.ListBackups(ctx)
+	if err != nil {
+		t.Fatalf("ListBackups() error: %v", err)
+	}
+	if len(records) != 1 {
+		t.Fatalf("records = %d, want 1 after retention", len(records))
+	}
+	if records[0].ID != newest.ID {
+		t.Errorf("surviving record ID = %d, want the newest %d", records[0].ID, newest.ID)
+	}
+}
+
+// stagingRemoteStorage uploads through the fake remote and drops the local archive
+// after a successful upload, like S3Storage does. Tests use it so the keepLocal=false
+// path runs without a live bucket.
+type stagingRemoteStorage struct {
+	fakeRemoteStorage
+	dir string
+}
+
+func (s *stagingRemoteStorage) staging() archiveTarget {
+	return archiveTarget{dir: s.dir, label: "s3", keepLocal: false}
+}
+
+func TestBackupService_CreateBackup_RemovesStagedArchiveForRemoteOnlyStorage(t *testing.T) {
+	stageDir := filepath.Join(t.TempDir(), "stage")
+	if err := os.MkdirAll(stageDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll() error: %v", err)
+	}
+	remote := &stagingRemoteStorage{dir: stageDir}
+	svc := newBackupServiceWithStorage(t, 10, filepath.Join(t.TempDir(), "backups"), remote)
+	ctx := context.Background()
+
+	record, err := svc.CreateBackup(ctx, domain.BackupTriggerCLI)
+	if err != nil {
+		t.Fatalf("CreateBackup() error: %v", err)
+	}
+	if record.Status != domain.BackupStatusCompleted {
+		t.Errorf("Status = %q, want %q", record.Status, domain.BackupStatusCompleted)
+	}
+	if record.Destination != "s3" {
+		t.Errorf("Destination = %q, want %q", record.Destination, "s3")
+	}
+
+	if len(remote.uploads) != 1 {
+		t.Fatalf("remote uploads = %d, want 1", len(remote.uploads))
+	}
+	upload := remote.uploads[0]
+	if upload.filename != record.Filename {
+		t.Errorf("uploaded filename = %q, want %q", upload.filename, record.Filename)
+	}
+	if len(upload.content) == 0 {
+		t.Error("uploaded archive content is empty")
+	}
+	if got := remote.objects[record.Filename]; !bytes.Equal(got, upload.content) {
+		t.Errorf("stored object = %d bytes, want the %d uploaded bytes", len(got), len(upload.content))
+	}
+	assertCompleteArchiveContent(t, upload.content)
+
+	if _, statErr := os.Stat(upload.localPath); !os.IsNotExist(statErr) {
+		t.Errorf("staged archive must be removed after a successful upload, stat error = %v", statErr)
+	}
+}
+
+// readFile fails the test when path cannot be read.
+func readFile(t *testing.T, path string) []byte {
+	t.Helper()
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile(%q) error: %v", path, err)
+	}
+	return content
+}
+
+// archiveEntries returns the file names held by a backup archive and fails the test
+// when the archive is not a readable gzip tar.
+func archiveEntries(t *testing.T, path string) []string {
+	t.Helper()
+	return archiveEntryNames(t, readFile(t, path))
+}
+
+// archiveEntryNames returns the file names held by an archive held in memory.
+func archiveEntryNames(t *testing.T, content []byte) []string {
+	t.Helper()
+	gzReader, err := gzip.NewReader(bytes.NewReader(content))
+	if err != nil {
+		t.Fatalf("gzip.NewReader() error: %v", err)
+	}
+	defer func() { _ = gzReader.Close() }()
+
+	var names []string
+	tarReader := tar.NewReader(gzReader)
+	for {
+		header, err := tarReader.Next()
+		if errors.Is(err, io.EOF) {
+			return names
+		}
+		if err != nil {
+			t.Fatalf("tar.Next() error: %v", err)
+		}
+		names = append(names, header.Name)
+	}
+}
+
+// assertCompleteArchive fails the test unless path holds a gzip tar with the files
+// every backup archive must contain.
+func assertCompleteArchive(t *testing.T, path string) {
+	t.Helper()
+	assertEntryNames(t, path, archiveEntries(t, path))
+}
+
+// assertCompleteArchiveContent fails the test unless content holds a gzip tar with
+// the files every backup archive must contain.
+func assertCompleteArchiveContent(t *testing.T, content []byte) {
+	t.Helper()
+	assertEntryNames(t, "in-memory archive", archiveEntryNames(t, content))
+}
+
+// assertEntryNames fails the test when a required archive entry is missing.
+func assertEntryNames(t *testing.T, label string, names []string) {
+	t.Helper()
+	for _, want := range []string{"database.db", "backup-meta.json"} {
+		if !slices.Contains(names, want) {
+			t.Errorf("%s entries = %v, want %q", label, names, want)
+		}
 	}
 }

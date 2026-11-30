@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -22,6 +23,23 @@ import (
 	"github.com/zajca/zfaktury/internal/repository"
 	"github.com/zajca/zfaktury/internal/version"
 )
+
+// UploadError marks a backup run that built a complete local archive and then
+// failed to upload it. The archive stays on disk for a retry, so a caller can report
+// it as kept; errors.Is(err, domain.ErrBackupUploadFailed) tells this failure apart
+// from a run that never produced an archive.
+type UploadError struct {
+	Err error
+}
+
+// Error returns the failed step and its cause.
+func (e *UploadError) Error() string { return "uploading backup archive: " + e.Err.Error() }
+
+// Unwrap exposes the cause of the upload failure.
+func (e *UploadError) Unwrap() error { return e.Err }
+
+// Is reports the upload step through domain.ErrBackupUploadFailed.
+func (e *UploadError) Is(target error) bool { return errors.Is(target, domain.ErrBackupUploadFailed) }
 
 // BackupStatus holds the current state of the backup system.
 type BackupStatus struct {
@@ -190,22 +208,66 @@ func (s *BackupService) performBackup(ctx context.Context, record *domain.Backup
 	}
 	dbSizeBytes := dbInfo.Size()
 
-	// Create tar.gz archive.
+	// Create tar.gz archive. The archive is built into its final path and removed
+	// again when the build fails, so a truncated file is never reported as kept.
 	archivePath := filepath.Join(destDir, filename)
+	built := false
+	defer func() {
+		if built {
+			return
+		}
+		if err := os.Remove(archivePath); err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				slog.Error("failed to remove incomplete backup archive", "path", archivePath, "error", err)
+			}
+			return
+		}
+		slog.Warn("removed incomplete backup archive", "path", archivePath)
+	}()
+
+	sizeBytes, fileCount, err := s.buildArchive(archivePath, tempDBPath, record, dbSizeBytes, migrationVersion)
+	if err != nil {
+		return err
+	}
+	built = true
+
+	record.SizeBytes = sizeBytes
+	record.FileCount = fileCount
+
+	// Upload to storage backend. A failed upload returns before the local archive is
+	// removed, so the archive stays available for a retry.
+	if err := s.storage.Upload(ctx, archivePath, filename); err != nil {
+		return &UploadError{Err: err}
+	}
+
+	// A remote-only backend stages the archive in a temp dir; drop the local copy
+	// only now that the upload succeeded.
+	if !target.keepLocal {
+		if err := os.Remove(archivePath); err != nil {
+			slog.Warn("failed to remove staged backup archive", "path", archivePath, "error", err)
+		}
+	}
+
+	return nil
+}
+
+// buildArchive writes the tar.gz archive of the vacuumed database, the documents,
+// the tax documents and the backup metadata to archivePath. It returns the archive
+// size and the number of files it holds. The file is only complete when no error is
+// returned; removing a partial archive is the caller's job.
+func (s *BackupService) buildArchive(archivePath, tempDBPath string, record *domain.BackupRecord, dbSizeBytes, migrationVersion int64) (sizeBytes int64, fileCount int, err error) {
 	archiveFile, err := os.Create(archivePath)
 	if err != nil {
-		return fmt.Errorf("creating archive file: %w", err)
+		return 0, 0, fmt.Errorf("creating archive file: %w", err)
 	}
 	defer func() { _ = archiveFile.Close() }()
 
 	gzWriter := gzip.NewWriter(archiveFile)
 	tarWriter := tar.NewWriter(gzWriter)
 
-	fileCount := 0
-
 	// Add database.db to archive.
 	if err := addFileToTar(tarWriter, tempDBPath, "database.db"); err != nil {
-		return fmt.Errorf("adding database to archive: %w", err)
+		return 0, 0, fmt.Errorf("adding database to archive: %w", err)
 	}
 	fileCount++
 
@@ -214,7 +276,7 @@ func (s *BackupService) performBackup(ctx context.Context, record *domain.Backup
 	if dirExists(documentsDir) {
 		count, err := addDirToTar(tarWriter, documentsDir, "documents")
 		if err != nil {
-			return fmt.Errorf("adding documents to archive: %w", err)
+			return 0, 0, fmt.Errorf("adding documents to archive: %w", err)
 		}
 		fileCount += count
 	}
@@ -224,7 +286,7 @@ func (s *BackupService) performBackup(ctx context.Context, record *domain.Backup
 	if dirExists(taxDocsDir) {
 		count, err := addDirToTar(tarWriter, taxDocsDir, "tax-documents")
 		if err != nil {
-			return fmt.Errorf("adding tax-documents to archive: %w", err)
+			return 0, 0, fmt.Errorf("adding tax-documents to archive: %w", err)
 		}
 		fileCount += count
 	}
@@ -239,48 +301,30 @@ func (s *BackupService) performBackup(ctx context.Context, record *domain.Backup
 	}
 	metaBytes, err := json.MarshalIndent(meta, "", "  ")
 	if err != nil {
-		return fmt.Errorf("marshalling backup meta: %w", err)
+		return 0, 0, fmt.Errorf("marshalling backup meta: %w", err)
 	}
 	if err := addBytesToTar(tarWriter, metaBytes, "backup-meta.json"); err != nil {
-		return fmt.Errorf("adding meta to archive: %w", err)
+		return 0, 0, fmt.Errorf("adding meta to archive: %w", err)
 	}
 	fileCount++
 
 	// Close writers to flush all data before getting file size.
 	if err := tarWriter.Close(); err != nil {
-		return fmt.Errorf("closing tar writer: %w", err)
+		return 0, 0, fmt.Errorf("closing tar writer: %w", err)
 	}
 	if err := gzWriter.Close(); err != nil {
-		return fmt.Errorf("closing gzip writer: %w", err)
+		return 0, 0, fmt.Errorf("closing gzip writer: %w", err)
 	}
 	if err := archiveFile.Close(); err != nil {
-		return fmt.Errorf("closing archive file: %w", err)
+		return 0, 0, fmt.Errorf("closing archive file: %w", err)
 	}
 
-	// Get archive size.
 	archiveInfo, err := os.Stat(archivePath)
 	if err != nil {
-		return fmt.Errorf("stat archive: %w", err)
+		return 0, 0, fmt.Errorf("stat archive: %w", err)
 	}
 
-	record.SizeBytes = archiveInfo.Size()
-	record.FileCount = fileCount
-
-	// Upload to storage backend. A failed upload returns before the local archive is
-	// removed, so the archive stays available for a retry.
-	if err := s.storage.Upload(ctx, archivePath, filename); err != nil {
-		return fmt.Errorf("uploading backup archive: %w", err)
-	}
-
-	// A remote-only backend stages the archive in a temp dir; drop the local copy
-	// only now that the upload succeeded.
-	if !target.keepLocal {
-		if err := os.Remove(archivePath); err != nil {
-			slog.Warn("failed to remove staged backup archive", "path", archivePath, "error", err)
-		}
-	}
-
-	return nil
+	return archiveInfo.Size(), fileCount, nil
 }
 
 // ListBackups returns all backup records ordered by created_at DESC.
@@ -385,20 +429,22 @@ func (s *BackupService) applyRetention(ctx context.Context) error {
 		return fmt.Errorf("listing backups for retention: %w", err)
 	}
 
-	// Only consider completed backups for retention.
-	var completed []domain.BackupRecord
+	// Count every record whose archive can exist on disk: a run whose upload failed
+	// keeps a complete local archive, so skipping failed records would let an outage
+	// grow the destination without bound.
+	tracked := make([]domain.BackupRecord, 0, len(records))
 	for _, r := range records {
-		if r.Status == domain.BackupStatusCompleted {
-			completed = append(completed, r)
+		if r.Status == domain.BackupStatusCompleted || r.Status == domain.BackupStatusFailed {
+			tracked = append(tracked, r)
 		}
 	}
 
-	if len(completed) <= s.cfg.RetentionCount {
+	if len(tracked) <= s.cfg.RetentionCount {
 		return nil
 	}
 
 	// Records are ordered by created_at DESC from the repo. Delete the oldest ones.
-	toDelete := completed[s.cfg.RetentionCount:]
+	toDelete := tracked[s.cfg.RetentionCount:]
 	for _, r := range toDelete {
 		// Remove the archive first: a record whose archive is still in storage must
 		// survive, otherwise the next run has nothing left to retry.

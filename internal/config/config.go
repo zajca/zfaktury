@@ -138,6 +138,16 @@ func (c *S3Config) IsConfigured() bool {
 	return c.Endpoint != "" && c.Bucket != ""
 }
 
+// Validate reports a half-filled [backup.s3] section. Setting only one of endpoint
+// and bucket would otherwise run a silent local-only backup on every path that asks
+// IsConfigured, so both fields are named in the error instead.
+func (c *S3Config) Validate() error {
+	if (c.Endpoint == "") == (c.Bucket == "") {
+		return nil
+	}
+	return fmt.Errorf("backup.s3.endpoint and backup.s3.bucket must both be set, got endpoint %q and bucket %q", c.Endpoint, c.Bucket)
+}
+
 // LogConfig holds logging settings.
 type LogConfig struct {
 	Path  string `toml:"path"`  // empty = stderr only

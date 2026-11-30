@@ -2,9 +2,12 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -55,6 +58,12 @@ func runBackupWith(cfgPath string, newRemote backupStorageFactory) error {
 		return fmt.Errorf("loading config: %w", err)
 	}
 
+	// A half-filled [backup.s3] is a configuration error, not a silent local-only
+	// run. serve rejects it through the same check in Config.Validate.
+	if err := cfg.Backup.S3.Validate(); err != nil {
+		return fmt.Errorf("validating backup configuration: %w", err)
+	}
+
 	db, err := database.New(cfg)
 	if err != nil {
 		return fmt.Errorf("opening database: %w", err)
@@ -80,10 +89,7 @@ func runBackupWith(cfgPath string, newRemote backupStorageFactory) error {
 	}
 	backupCfg.Destination = destDir
 
-	backupStorage, err := resolveBackupStorage(cfg.Backup.S3, destDir, newRemote)
-	if err != nil {
-		return err
-	}
+	backupStorage := resolveBackupStorage(cfg.Backup.S3, destDir, newRemote)
 
 	backupHistoryRepo := repository.NewBackupHistoryRepository(db)
 	backupSvc := service.NewBackupService(backupHistoryRepo, db, backupCfg, cfg.DataDir, backupStorage)
@@ -112,30 +118,80 @@ func runBackupWith(cfgPath string, newRemote backupStorageFactory) error {
 
 // resolveBackupStorage picks the storage backend for a CLI backup. With [backup.s3]
 // configured the archive is kept in destDir and uploaded as well, so a failed
-// upload never costs the local archive; an unusable S3 configuration is an error
-// instead of a silent fallback to local storage.
-func resolveBackupStorage(s3 config.S3Config, destDir string, newRemote backupStorageFactory) (service.BackupStorage, error) {
+// upload never costs the local archive.
+func resolveBackupStorage(s3 config.S3Config, destDir string, newRemote backupStorageFactory) service.BackupStorage {
 	if !s3.IsConfigured() {
-		return service.NewLocalStorage(destDir), nil
+		return service.NewLocalStorage(destDir)
 	}
-
-	remote, err := newRemote(s3)
-	if err != nil {
-		return nil, fmt.Errorf("initializing S3 backup storage: %w", err)
-	}
-	return service.NewLocalAndRemoteStorage(destDir, remote), nil
+	return service.NewLocalAndRemoteStorage(destDir, &deferredRemoteStorage{cfg: s3, build: newRemote})
 }
 
-// backupFailure adds the kept archive to a failed backup error, so the user knows
-// the data is on disk even though the run failed.
-func backupFailure(err error, destDir string, record *domain.BackupRecord) error {
-	if record != nil && record.Filename != "" {
-		archivePath := filepath.Join(destDir, record.Filename)
-		if _, statErr := os.Stat(archivePath); statErr == nil {
-			return fmt.Errorf("creating backup: %w; the archive was kept at %s", err, archivePath)
+// deferredRemoteStorage builds the remote backend on its first use instead of at
+// startup. Every backup therefore writes its complete local archive before it
+// depends on the network: an unreachable bucket, a rotated key or a bucket typo
+// costs the upload only, never the local backup.
+type deferredRemoteStorage struct {
+	build  backupStorageFactory
+	cfg    config.S3Config
+	remote service.BackupStorage
+	err    error
+	once   sync.Once
+}
+
+// resolve builds the remote backend once and returns its result.
+func (d *deferredRemoteStorage) resolve() (service.BackupStorage, error) {
+	d.once.Do(func() {
+		d.remote, d.err = d.build(d.cfg)
+		if d.err != nil {
+			d.err = fmt.Errorf("could not initialize S3 backup storage, check [backup.s3]: %w", d.err)
 		}
+	})
+	return d.remote, d.err
+}
+
+// Upload builds the remote backend if needed and uploads the archive.
+func (d *deferredRemoteStorage) Upload(ctx context.Context, localPath, filename string) error {
+	remote, err := d.resolve()
+	if err != nil {
+		return err
 	}
-	return fmt.Errorf("creating backup: %w", err)
+	return remote.Upload(ctx, localPath, filename)
+}
+
+// Download builds the remote backend if needed and reads the object.
+func (d *deferredRemoteStorage) Download(ctx context.Context, filename string) (io.ReadCloser, int64, error) {
+	remote, err := d.resolve()
+	if err != nil {
+		return nil, 0, err
+	}
+	return remote.Download(ctx, filename)
+}
+
+// Delete builds the remote backend if needed and removes the object.
+func (d *deferredRemoteStorage) Delete(ctx context.Context, filename string) error {
+	remote, err := d.resolve()
+	if err != nil {
+		return err
+	}
+	return remote.Delete(ctx, filename)
+}
+
+// backupFailure explains a failed backup run. A complete archive stays on disk only
+// when the run got as far as the upload; a run that failed while building the
+// archive removed the partial file, so the message says that no archive was
+// created.
+func backupFailure(err error, destDir string, record *domain.BackupRecord) error {
+	if !errors.Is(err, domain.ErrBackupUploadFailed) {
+		return fmt.Errorf("creating backup: %w; no archive was created", err)
+	}
+	if record == nil || record.Filename == "" {
+		return fmt.Errorf("creating backup: %w; the archive was not kept", err)
+	}
+	archivePath := filepath.Join(destDir, record.Filename)
+	if _, statErr := os.Stat(archivePath); statErr != nil {
+		return fmt.Errorf("creating backup: %w; the archive was not kept", err)
+	}
+	return fmt.Errorf("creating backup: %w; the archive was kept at %s", err, archivePath)
 }
 
 // formatBytes formats a byte count into a human-readable string.

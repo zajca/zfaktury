@@ -16,6 +16,16 @@ import (
 type S3Storage struct {
 	client *minio.Client
 	bucket string
+	// prefix is the normalised object key prefix; the zero value is the bucket root.
+	prefix config.ObjectPrefix
+}
+
+// keyFor returns the bucket key of an archive name. Upload, download and delete all
+// address the bucket through it, so a configured prefix cannot leave an operation
+// behind at the bucket root: an object written under <prefix>/<name> and deleted under
+// <name> would never be removed by retention.
+func (s *S3Storage) keyFor(name string) string {
+	return s.prefix.Key(name)
 }
 
 // parseS3Endpoint normalizes a configured S3 endpoint into the host[:port] form the
@@ -51,6 +61,13 @@ func parseS3Endpoint(raw string, useSSL bool) (endpoint string, secure bool, err
 
 // NewS3Storage creates an S3Storage, verifies the bucket exists, and returns it.
 func NewS3Storage(cfg config.S3Config) (*S3Storage, error) {
+	// The prefix is normalised once, here, so every key operation of this storage uses
+	// the same value and a bad prefix fails before any network call.
+	prefix, err := cfg.ObjectPrefix()
+	if err != nil {
+		return nil, fmt.Errorf("creating S3 client: %w", err)
+	}
+
 	endpoint, secure, err := parseS3Endpoint(cfg.Endpoint, cfg.UseSSL)
 	if err != nil {
 		return nil, fmt.Errorf("creating S3 client: %w", err)
@@ -76,6 +93,7 @@ func NewS3Storage(cfg config.S3Config) (*S3Storage, error) {
 	return &S3Storage{
 		client: client,
 		bucket: cfg.Bucket,
+		prefix: prefix,
 	}, nil
 }
 
@@ -87,7 +105,7 @@ func (s *S3Storage) staging() archiveTarget {
 
 // Upload puts the local archive file into S3.
 func (s *S3Storage) Upload(ctx context.Context, localPath, filename string) error {
-	_, err := s.client.FPutObject(ctx, s.bucket, filename, localPath, minio.PutObjectOptions{
+	_, err := s.client.FPutObject(ctx, s.bucket, s.keyFor(filename), localPath, minio.PutObjectOptions{
 		ContentType: "application/gzip",
 	})
 	if err != nil {
@@ -98,7 +116,7 @@ func (s *S3Storage) Upload(ctx context.Context, localPath, filename string) erro
 
 // Download returns a reader for the S3 object and its size.
 func (s *S3Storage) Download(ctx context.Context, filename string) (io.ReadCloser, int64, error) {
-	obj, err := s.client.GetObject(ctx, s.bucket, filename, minio.GetObjectOptions{})
+	obj, err := s.client.GetObject(ctx, s.bucket, s.keyFor(filename), minio.GetObjectOptions{})
 	if err != nil {
 		return nil, 0, fmt.Errorf("getting S3 object: %w", err)
 	}
@@ -114,7 +132,7 @@ func (s *S3Storage) Download(ctx context.Context, filename string) (io.ReadClose
 
 // Delete removes the object from S3. Missing objects are silently ignored.
 func (s *S3Storage) Delete(ctx context.Context, filename string) error {
-	err := s.client.RemoveObject(ctx, s.bucket, filename, minio.RemoveObjectOptions{})
+	err := s.client.RemoveObject(ctx, s.bucket, s.keyFor(filename), minio.RemoveObjectOptions{})
 	if err != nil {
 		return fmt.Errorf("deleting S3 object: %w", err)
 	}

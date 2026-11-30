@@ -2,8 +2,10 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"strings"
 
@@ -130,11 +132,37 @@ func (s *S3Storage) Download(ctx context.Context, filename string) (io.ReadClose
 	return obj, info.Size, nil
 }
 
-// Delete removes the object from S3. Missing objects are silently ignored.
+// Delete removes the object from S3 and reports a key without an object as
+// ErrArchiveNotFound.
+//
+// The object is checked with a HEAD first because S3 answers DeleteObject for a key
+// that does not exist with 204, exactly as it answers a delete that removed the object.
+// Without the check a delete of a key the archive is not stored under would look like a
+// success: a pre-prefix object at the bucket root, or one moved by hand, would stay in
+// the bucket while the caller dropped its record and logged a deletion that never
+// happened.
 func (s *S3Storage) Delete(ctx context.Context, filename string) error {
-	err := s.client.RemoveObject(ctx, s.bucket, s.keyFor(filename), minio.RemoveObjectOptions{})
-	if err != nil {
-		return fmt.Errorf("deleting S3 object: %w", err)
+	key := s.keyFor(filename)
+	if _, err := s.client.StatObject(ctx, s.bucket, key, minio.StatObjectOptions{}); err != nil {
+		if isS3NotFound(err) {
+			return fmt.Errorf("deleting S3 object %q: %w", key, ErrArchiveNotFound)
+		}
+		return fmt.Errorf("checking S3 object %q before deleting: %w", key, err)
+	}
+
+	if err := s.client.RemoveObject(ctx, s.bucket, key, minio.RemoveObjectOptions{}); err != nil {
+		return fmt.Errorf("deleting S3 object %q: %w", key, err)
 	}
 	return nil
+}
+
+// isS3NotFound reports whether err is the bucket's way of saying the key holds no
+// object. A missing key answers NoSuchKey, and a 404 without a decodable body falls back
+// to the same meaning through its status code.
+func isS3NotFound(err error) bool {
+	var resp minio.ErrorResponse
+	if errors.As(err, &resp) {
+		return resp.Code == "NoSuchKey" || resp.StatusCode == http.StatusNotFound
+	}
+	return false
 }

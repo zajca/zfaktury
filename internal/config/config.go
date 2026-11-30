@@ -145,7 +145,8 @@ type ObjectPrefix string
 // slashes are trimmed and a value that is empty afterwards means the bucket root. A
 // prefix is a path inside the bucket, so everything that could escape it or break the
 // key is refused rather than rewritten: a backslash, any whitespace (a leading or
-// trailing space included), a control character, ".." and an empty path element.
+// trailing space included), a control character, a ".." and a "." path element, and an
+// empty path element.
 //
 // All key operations read the prefix through this function, so a CLI backup and a
 // serve backup address the same object.
@@ -165,6 +166,14 @@ func ParseObjectPrefix(raw string) (ObjectPrefix, error) {
 	}
 	if strings.Contains(prefix, "..") {
 		return "", fmt.Errorf("backup.s3.prefix %q must not contain %q", raw, "..")
+	}
+	// A "." element would not escape the prefix on S3, which stores the key literally,
+	// but it is the shape of a relative path: two configuration values then address two
+	// different keys for the same archive name.
+	for _, element := range strings.Split(prefix, "/") {
+		if element == "." {
+			return "", fmt.Errorf("backup.s3.prefix %q must not contain a %q path element", raw, ".")
+		}
 	}
 	if strings.Contains(prefix, "//") {
 		return "", fmt.Errorf("backup.s3.prefix %q must not contain an empty path element", raw)

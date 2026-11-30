@@ -57,6 +57,21 @@ func TestParseObjectPrefix(t *testing.T) {
 			wantErr: `must not contain ".."`,
 		},
 		{
+			name:    "current directory is refused",
+			raw:     ".",
+			wantErr: `backup.s3.prefix "." must not contain a "." path element`,
+		},
+		{
+			name:    "current element inside a path is refused",
+			raw:     "a/./b",
+			wantErr: `must not contain a "." path element`,
+		},
+		{
+			name:    "leading current element is refused",
+			raw:     "./zfaktury",
+			wantErr: `must not contain a "." path element`,
+		},
+		{
 			name:    "backslash is refused",
 			raw:     `a\b`,
 			wantErr: `backup.s3.prefix "a\\b" must not contain a backslash`,
@@ -150,6 +165,7 @@ func TestS3ConfigValidate_Prefix(t *testing.T) {
 		s3   S3Config
 	}{
 		{name: "parent directory", s3: configured("../zfaktury")},
+		{name: "current directory element", s3: configured("zfaktury/./archives")},
 		{name: "backslash", s3: configured(`zfaktury\archives`)},
 		{name: "space", s3: configured("z faktury")},
 	}

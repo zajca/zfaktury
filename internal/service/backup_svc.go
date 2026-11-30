@@ -476,6 +476,14 @@ func (s *BackupService) applyRetention(ctx context.Context) error {
 			// Remove the archive first: a record whose archive is still in storage must
 			// survive, otherwise the next run has nothing left to retry.
 			if err := s.storage.Delete(ctx, r.Filename); err != nil {
+				if errors.Is(err, ErrArchiveNotFound) {
+					// S3 answers a delete of a missing key with 204, so a backend that checks
+					// first reports it here instead. Nothing was removed, so the record stays
+					// and must not be logged as a deleted backup.
+					slog.Warn("retention: the archive is not at the expected key, keeping the record",
+						"id", r.ID, "filename", r.Filename, "error", err)
+					continue
+				}
 				slog.Error("retention: failed to delete backup archive, keeping the record",
 					"id", r.ID, "filename", r.Filename, "error", err)
 				continue

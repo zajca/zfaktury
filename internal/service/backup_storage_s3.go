@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
+	"strings"
 
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
@@ -16,11 +18,47 @@ type S3Storage struct {
 	bucket string
 }
 
+// parseS3Endpoint normalises a configured S3 endpoint into the host[:port] form the
+// minio client expects and decides whether the connection uses TLS.
+//
+// A leading "https://" or "http://" is stripped and wins over useSSL, so an
+// endpoint copied from a provider console works as is. An endpoint without a
+// scheme keeps the configured useSSL. Anything beyond the host (path, query,
+// fragment) is rejected because the client only accepts a host and an optional
+// port.
+func parseS3Endpoint(raw string, useSSL bool) (endpoint string, secure bool, err error) {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return "", false, fmt.Errorf("s3 endpoint is empty")
+	}
+
+	secure = useSSL
+	if rest, ok := strings.CutPrefix(value, "https://"); ok {
+		value, secure = rest, true
+	} else if rest, ok := strings.CutPrefix(value, "http://"); ok {
+		value, secure = rest, false
+	}
+
+	if value == "" {
+		return "", false, fmt.Errorf("s3 endpoint %q has no host", raw)
+	}
+	if strings.ContainsAny(value, "/?#") {
+		return "", false, fmt.Errorf("s3 endpoint %q must be a host with an optional port, without a path", raw)
+	}
+
+	return value, secure, nil
+}
+
 // NewS3Storage creates an S3Storage, verifies the bucket exists, and returns it.
 func NewS3Storage(cfg config.S3Config) (*S3Storage, error) {
-	client, err := minio.New(cfg.Endpoint, &minio.Options{
+	endpoint, secure, err := parseS3Endpoint(cfg.Endpoint, cfg.UseSSL)
+	if err != nil {
+		return nil, fmt.Errorf("creating S3 client: %w", err)
+	}
+
+	client, err := minio.New(endpoint, &minio.Options{
 		Creds:  credentials.NewStaticV4(cfg.AccessKey, cfg.SecretKey, ""),
-		Secure: cfg.UseSSL,
+		Secure: secure,
 		Region: cfg.Region,
 	})
 	if err != nil {
@@ -39,6 +77,12 @@ func NewS3Storage(cfg config.S3Config) (*S3Storage, error) {
 		client: client,
 		bucket: cfg.Bucket,
 	}, nil
+}
+
+// staging stages the archive in the system temp dir and drops the local copy once
+// the upload succeeded: the bucket holds the only copy.
+func (s *S3Storage) staging() archiveTarget {
+	return archiveTarget{dir: os.TempDir(), label: "s3"}
 }
 
 // Upload puts the local archive file into S3.

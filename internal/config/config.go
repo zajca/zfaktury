@@ -40,12 +40,12 @@ const configTemplate = `# ZFaktury configuration
 # schedule = ""                 # Cron expression, e.g. "0 2 * * *"
 # retention_count = 10          # Keep last N backups, 0 = keep all
 # [backup.s3]                   # S3-compatible storage (AWS S3, MinIO, Backblaze B2, Cloudflare R2)
-# endpoint = ""                 # e.g. "s3.amazonaws.com" or "minio.example.com:9000"
+# endpoint = ""                 # e.g. "s3.amazonaws.com" or "https://s3.eu-central-003.backblazeb2.com" (a scheme sets use_ssl)
 # region = ""                   # e.g. "eu-central-1"
 # bucket = ""                   # Bucket name
 # access_key = ""
 # secret_key = ""
-# use_ssl = true
+# use_ssl = true                # Ignored when the endpoint carries a scheme
 
 # [ocr]
 # provider = ""

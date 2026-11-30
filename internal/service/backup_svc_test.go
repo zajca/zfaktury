@@ -9,6 +9,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -503,5 +505,194 @@ func TestBackupService_CreateBackup_WithDocuments(t *testing.T) {
 	// database.db + invoice.pdf + backup-meta.json = 3
 	if record.FileCount < 3 {
 		t.Errorf("FileCount = %d, want >= 3 (db + document + meta)", record.FileCount)
+	}
+}
+
+// newBackupServiceWithStorage builds a BackupService over a real test DB that stages
+// archives into destDir and uploads through the given storage backend.
+func newBackupServiceWithStorage(t *testing.T, retentionCount int, destDir string, storage BackupStorage) *BackupService {
+	t.Helper()
+	db := testutil.NewTestDB(t)
+	cfg := config.BackupConfig{
+		Destination:    destDir,
+		RetentionCount: retentionCount,
+	}
+	return NewBackupService(repository.NewBackupHistoryRepository(db), db, cfg, t.TempDir(), storage)
+}
+
+func TestBackupService_ArchiveTarget(t *testing.T) {
+	dataDir := t.TempDir()
+	destDir := filepath.Join(t.TempDir(), "backups")
+	remote := &fakeRemoteStorage{}
+
+	tests := []struct {
+		name    string
+		storage BackupStorage
+		cfg     config.BackupConfig
+		want    archiveTarget
+	}{
+		{
+			name:    "local storage builds in its own directory",
+			storage: NewLocalStorage(destDir),
+			cfg:     config.BackupConfig{Destination: "/ignored"},
+			want:    archiveTarget{dir: destDir, label: destDir, keepLocal: true},
+		},
+		{
+			name:    "s3 storage stages in the temp dir and drops the local copy",
+			storage: &S3Storage{},
+			cfg:     config.BackupConfig{Destination: destDir},
+			want:    archiveTarget{dir: os.TempDir(), label: "s3", keepLocal: false},
+		},
+		{
+			name:    "local and remote storage keeps its local directory",
+			storage: NewLocalAndRemoteStorage(destDir, remote),
+			cfg:     config.BackupConfig{Destination: "/ignored"},
+			want:    archiveTarget{dir: destDir, label: destDir, keepLocal: true},
+		},
+		{
+			name:    "backend without a layout uses the configured destination",
+			storage: remote,
+			cfg:     config.BackupConfig{Destination: destDir},
+			want:    archiveTarget{dir: destDir, label: destDir, keepLocal: true},
+		},
+		{
+			name:    "backend without a layout falls back to the data directory",
+			storage: remote,
+			want: archiveTarget{
+				dir:       filepath.Join(dataDir, "backups"),
+				label:     filepath.Join(dataDir, "backups"),
+				keepLocal: true,
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := NewBackupService(nil, nil, tt.cfg, dataDir, tt.storage)
+			if got := svc.archiveTarget(); got != tt.want {
+				t.Errorf("archiveTarget() = %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestBackupService_CreateBackup_UploadsAndKeepsLocalArchive(t *testing.T) {
+	destDir := filepath.Join(t.TempDir(), "backups")
+	remote := &fakeRemoteStorage{}
+	svc := newBackupServiceWithStorage(t, 10, destDir, NewLocalAndRemoteStorage(destDir, remote))
+	ctx := context.Background()
+
+	record, err := svc.CreateBackup(ctx, domain.BackupTriggerCLI)
+	if err != nil {
+		t.Fatalf("CreateBackup() error: %v", err)
+	}
+
+	if record.Status != domain.BackupStatusCompleted {
+		t.Errorf("Status = %q, want %q", record.Status, domain.BackupStatusCompleted)
+	}
+	if record.Destination != destDir {
+		t.Errorf("Destination = %q, want %q", record.Destination, destDir)
+	}
+
+	archivePath := filepath.Join(destDir, record.Filename)
+	info, err := os.Stat(archivePath)
+	if err != nil {
+		t.Fatalf("local archive must be kept after the upload: %v", err)
+	}
+	if info.Size() != record.SizeBytes {
+		t.Errorf("archive size = %d, want %d", info.Size(), record.SizeBytes)
+	}
+
+	if len(remote.uploads) != 1 {
+		t.Fatalf("remote uploads = %d, want 1", len(remote.uploads))
+	}
+	if got := remote.uploads[0]; got.localPath != archivePath || got.filename != record.Filename {
+		t.Errorf("upload = %+v, want {localPath: %q, filename: %q}", got, archivePath, record.Filename)
+	}
+}
+
+func TestBackupService_CreateBackup_UploadFailureKeepsArchiveAndRecord(t *testing.T) {
+	destDir := filepath.Join(t.TempDir(), "backups")
+	uploadErr := errors.New("bucket unreachable")
+	remote := &fakeRemoteStorage{uploadErr: uploadErr}
+	svc := newBackupServiceWithStorage(t, 10, destDir, NewLocalAndRemoteStorage(destDir, remote))
+	ctx := context.Background()
+
+	record, err := svc.CreateBackup(ctx, domain.BackupTriggerCLI)
+	if err == nil {
+		t.Fatal("CreateBackup() = nil error, want the upload failure")
+	}
+	if !errors.Is(err, uploadErr) {
+		t.Errorf("error = %v, want it to wrap %v", err, uploadErr)
+	}
+	if record == nil {
+		t.Fatal("CreateBackup() record = nil, want the failed record")
+	}
+	if record.Status != domain.BackupStatusFailed {
+		t.Errorf("Status = %q, want %q", record.Status, domain.BackupStatusFailed)
+	}
+	if !strings.Contains(record.ErrorMessage, uploadErr.Error()) {
+		t.Errorf("ErrorMessage = %q, want it to mention %q", record.ErrorMessage, uploadErr)
+	}
+
+	if _, statErr := os.Stat(filepath.Join(destDir, record.Filename)); statErr != nil {
+		t.Errorf("archive must stay on disk after a failed upload: %v", statErr)
+	}
+
+	stored, err := svc.GetBackup(ctx, record.ID)
+	if err != nil {
+		t.Fatalf("GetBackup() error: %v", err)
+	}
+	if stored.Status != domain.BackupStatusFailed {
+		t.Errorf("stored Status = %q, want %q", stored.Status, domain.BackupStatusFailed)
+	}
+}
+
+func TestBackupService_RetentionKeepsRecordWhenArchiveDeleteFails(t *testing.T) {
+	destDir := filepath.Join(t.TempDir(), "backups")
+	deleteErr := errors.New("delete denied")
+	remote := &fakeRemoteStorage{deleteErr: deleteErr}
+	svc := newBackupServiceWithStorage(t, 1, destDir, NewLocalAndRemoteStorage(destDir, remote))
+	ctx := context.Background()
+
+	first, err := svc.CreateBackup(ctx, domain.BackupTriggerCLI)
+	if err != nil {
+		t.Fatalf("first CreateBackup() error: %v", err)
+	}
+
+	// Distinct created_at seconds keep the retention order deterministic.
+	time.Sleep(1100 * time.Millisecond)
+	if _, err := svc.CreateBackup(ctx, domain.BackupTriggerCLI); err != nil {
+		t.Fatalf("second CreateBackup() error: %v", err)
+	}
+
+	records, err := svc.ListBackups(ctx)
+	if err != nil {
+		t.Fatalf("ListBackups() error: %v", err)
+	}
+	if len(records) != 2 {
+		t.Fatalf("records = %d, want 2: the record of a failed archive delete must be kept", len(records))
+	}
+
+	// Once the delete works, the next run retries and drops the old backup.
+	remote.deleteErr = nil
+	time.Sleep(1100 * time.Millisecond)
+	newest, err := svc.CreateBackup(ctx, domain.BackupTriggerCLI)
+	if err != nil {
+		t.Fatalf("third CreateBackup() error: %v", err)
+	}
+
+	records, err = svc.ListBackups(ctx)
+	if err != nil {
+		t.Fatalf("ListBackups() error: %v", err)
+	}
+	if len(records) != 1 {
+		t.Fatalf("records = %d, want 1 after the retried cleanup", len(records))
+	}
+	if records[0].ID != newest.ID {
+		t.Errorf("remaining record ID = %d, want the newest %d", records[0].ID, newest.ID)
+	}
+	if !slices.Contains(remote.deletes, first.Filename) {
+		t.Errorf("remote deletes = %v, want the kept record's archive %s", remote.deletes, first.Filename)
 	}
 }

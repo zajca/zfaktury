@@ -39,6 +39,21 @@ type backupMeta struct {
 	DBSizeBytes        int64  `json:"db_size_bytes"`
 }
 
+// archiveTarget describes where the service builds a backup archive, what the
+// backup history records as its destination, and whether the local copy survives a
+// successful upload.
+type archiveTarget struct {
+	dir       string
+	label     string
+	keepLocal bool
+}
+
+// archiveStaging is implemented by storage backends that know how an archive must
+// be staged for them: where it is built and whether it is kept locally.
+type archiveStaging interface {
+	staging() archiveTarget
+}
+
 // BackupService handles creating, listing, and managing backup archives.
 type BackupService struct {
 	repo    repository.BackupHistoryRepo
@@ -46,21 +61,34 @@ type BackupService struct {
 	cfg     config.BackupConfig
 	dataDir string
 	storage BackupStorage
-	isS3    bool
 	running atomic.Bool
 }
 
 // NewBackupService creates a new BackupService.
 func NewBackupService(repo repository.BackupHistoryRepo, db *sql.DB, cfg config.BackupConfig, dataDir string, storage BackupStorage) *BackupService {
-	_, isS3 := storage.(*S3Storage)
 	return &BackupService{
 		repo:    repo,
 		db:      db,
 		cfg:     cfg,
 		dataDir: dataDir,
 		storage: storage,
-		isS3:    isS3,
 	}
+}
+
+// archiveTarget resolves the archive staging layout for the configured storage
+// backend.
+func (s *BackupService) archiveTarget() archiveTarget {
+	if staging, ok := s.storage.(archiveStaging); ok {
+		return staging.staging()
+	}
+
+	// Backends that do not declare a layout keep the archive in the configured
+	// destination directory.
+	dir := s.cfg.Destination
+	if dir == "" {
+		dir = filepath.Join(s.dataDir, "backups")
+	}
+	return archiveTarget{dir: dir, label: dir, keepLocal: true}
 }
 
 // CreateBackup performs a full backup: VACUUM INTO temp file, tar.gz archive
@@ -74,18 +102,9 @@ func (s *BackupService) CreateBackup(ctx context.Context, trigger string) (*doma
 
 	startTime := time.Now()
 
-	// Determine working directory for archive creation.
-	// For S3 storage, use a temp dir; for local, use the configured destination.
-	var destDir string
-	if s.isS3 {
-		destDir = os.TempDir()
-	} else {
-		destDir = s.cfg.Destination
-		if destDir == "" {
-			destDir = filepath.Join(s.dataDir, "backups")
-		}
-	}
-	if err := os.MkdirAll(destDir, 0o755); err != nil {
+	// Resolve where the archive is built and whether it stays there after upload.
+	target := s.archiveTarget()
+	if err := os.MkdirAll(target.dir, 0o755); err != nil {
 		return nil, fmt.Errorf("creating backup destination directory: %w", err)
 	}
 
@@ -93,18 +112,12 @@ func (s *BackupService) CreateBackup(ctx context.Context, trigger string) (*doma
 	ts := startTime.Format("2006-01-02T15-04-05")
 	filename := fmt.Sprintf("zfaktury-backup-%s.tar.gz", ts)
 
-	// Determine storage destination label for the record.
-	destination := destDir
-	if s.isS3 {
-		destination = "s3"
-	}
-
 	// Create the initial record in DB.
 	record := &domain.BackupRecord{
 		Filename:    filename,
 		Status:      domain.BackupStatusRunning,
 		Trigger:     trigger,
-		Destination: destination,
+		Destination: target.label,
 		CreatedAt:   startTime,
 	}
 	if err := s.repo.Create(ctx, record); err != nil {
@@ -112,7 +125,7 @@ func (s *BackupService) CreateBackup(ctx context.Context, trigger string) (*doma
 	}
 
 	// Run the actual backup; on failure update the record.
-	if err := s.performBackup(ctx, record, destDir, filename); err != nil {
+	if err := s.performBackup(ctx, record, target); err != nil {
 		now := time.Now()
 		record.Status = domain.BackupStatusFailed
 		record.ErrorMessage = err.Error()
@@ -140,6 +153,7 @@ func (s *BackupService) CreateBackup(ctx context.Context, trigger string) (*doma
 
 	slog.Info("backup completed",
 		"filename", filename,
+		"destination", record.Destination,
 		"size_bytes", record.SizeBytes,
 		"file_count", record.FileCount,
 		"duration_ms", record.DurationMs,
@@ -149,7 +163,10 @@ func (s *BackupService) CreateBackup(ctx context.Context, trigger string) (*doma
 }
 
 // performBackup executes the core backup logic: vacuum, tar, archive.
-func (s *BackupService) performBackup(ctx context.Context, record *domain.BackupRecord, destDir, filename string) error {
+func (s *BackupService) performBackup(ctx context.Context, record *domain.BackupRecord, target archiveTarget) error {
+	destDir := target.dir
+	filename := record.Filename
+
 	// Get DB migration version.
 	migrationVersion, err := s.getDBMigrationVersion(ctx)
 	if err != nil {
@@ -249,14 +266,18 @@ func (s *BackupService) performBackup(ctx context.Context, record *domain.Backup
 	record.SizeBytes = archiveInfo.Size()
 	record.FileCount = fileCount
 
-	// Upload to storage backend.
+	// Upload to storage backend. A failed upload returns before the local archive is
+	// removed, so the archive stays available for a retry.
 	if err := s.storage.Upload(ctx, archivePath, filename); err != nil {
 		return fmt.Errorf("uploading backup archive: %w", err)
 	}
 
-	// For S3 storage, remove the local temp archive after successful upload.
-	if s.isS3 {
-		_ = os.Remove(archivePath)
+	// A remote-only backend stages the archive in a temp dir; drop the local copy
+	// only now that the upload succeeded.
+	if !target.keepLocal {
+		if err := os.Remove(archivePath); err != nil {
+			slog.Warn("failed to remove staged backup archive", "path", archivePath, "error", err)
+		}
 	}
 
 	return nil
@@ -379,10 +400,18 @@ func (s *BackupService) applyRetention(ctx context.Context) error {
 	// Records are ordered by created_at DESC from the repo. Delete the oldest ones.
 	toDelete := completed[s.cfg.RetentionCount:]
 	for _, r := range toDelete {
-		slog.Info("retention: deleting old backup", "id", r.ID, "filename", r.Filename)
-		if err := s.DeleteBackup(ctx, r.ID); err != nil {
-			slog.Error("retention: failed to delete backup", "id", r.ID, "error", err)
+		// Remove the archive first: a record whose archive is still in storage must
+		// survive, otherwise the next run has nothing left to retry.
+		if err := s.storage.Delete(ctx, r.Filename); err != nil {
+			slog.Error("retention: failed to delete backup archive, keeping the record",
+				"id", r.ID, "filename", r.Filename, "error", err)
+			continue
 		}
+		if err := s.repo.Delete(ctx, r.ID); err != nil {
+			slog.Error("retention: failed to delete backup record", "id", r.ID, "error", err)
+			continue
+		}
+		slog.Info("retention: deleted old backup", "id", r.ID, "filename", r.Filename)
 	}
 
 	return nil

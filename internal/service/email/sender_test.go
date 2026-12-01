@@ -1,6 +1,8 @@
 package email
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"net"
@@ -336,13 +338,62 @@ func (s *fakeSMTPServer) Data() []byte {
 	return append([]byte(nil), s.data...)
 }
 
-// assertNoBccHeader fails when the raw message carries a Bcc header, which would
-// expose the configured addresses to every visible recipient.
-func assertNoBccHeader(t *testing.T, raw []byte) {
+// parseReceivedHeader parses the header block of a received message. The fake
+// SMTP server's dot reader turns CRLF into LF, and a message captured elsewhere
+// may keep CRLF, so the assertion must not depend on the line-ending style.
+func parseReceivedHeader(t *testing.T, raw []byte) textproto.MIMEHeader {
 	t.Helper()
-	for _, line := range strings.Split(string(raw), "\r\n") {
+	header, err := textproto.NewReader(bufio.NewReader(bytes.NewReader(raw))).ReadMIMEHeader()
+	if err != nil {
+		t.Fatalf("parsing received message headers: %v", err)
+	}
+	if len(header) == 0 {
+		t.Fatal("received message has no headers, the header checks would prove nothing")
+	}
+	return header
+}
+
+// assertNoBccHeader fails when the received message carries a Bcc header, which
+// would expose the configured addresses to every visible recipient. expectedHeaders
+// names headers the message must carry, so a broken parse cannot make the check
+// vacuously true.
+func assertNoBccHeader(t *testing.T, raw []byte, expectedHeaders ...string) {
+	t.Helper()
+
+	header := parseReceivedHeader(t, raw)
+	if values := header.Values("Bcc"); len(values) > 0 {
+		t.Errorf("received message carries a Bcc header: %v", values)
+	}
+	for _, key := range expectedHeaders {
+		if _, ok := header[key]; !ok {
+			t.Errorf("header %q is missing from the received message, the header check proves nothing", key)
+		}
+	}
+
+	// Second guard, independent of the parser: scan every line after normalising
+	// the line endings.
+	normalized := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	for _, line := range strings.Split(normalized, "\n") {
 		if strings.HasPrefix(strings.ToLower(line), "bcc:") {
-			t.Errorf("raw message carries a Bcc header: %q", line)
+			t.Errorf("received message carries a Bcc header: %q", line)
+		}
+	}
+}
+
+// assertHeadersDoNotMention fails when any header of the received message
+// contains one of the given values. It catches an address leaked under a header
+// name other than Bcc.
+func assertHeadersDoNotMention(t *testing.T, raw []byte, values ...string) {
+	t.Helper()
+
+	header := parseReceivedHeader(t, raw)
+	for key, headerValues := range header {
+		for _, headerValue := range headerValues {
+			for _, value := range values {
+				if strings.Contains(strings.ToLower(headerValue), strings.ToLower(value)) {
+					t.Errorf("header %q mentions %s: %q", key, value, headerValue)
+				}
+			}
 		}
 	}
 }
@@ -380,7 +431,7 @@ func TestSend_ConfiguredBccIsAnEnvelopeRecipientOnly(t *testing.T) {
 	if len(raw) == 0 {
 		t.Fatal("fake SMTP server received no message body")
 	}
-	assertNoBccHeader(t, raw)
+	assertNoBccHeader(t, raw, "To", "Cc")
 }
 
 func TestSend_BccOnlyRecipientStillDelivered(t *testing.T) {
@@ -407,7 +458,11 @@ func TestSend_BccOnlyRecipientStillDelivered(t *testing.T) {
 	if strings.Join(recipients, ",") != strings.Join(want, ",") {
 		t.Errorf("envelope recipients = %v, want %v", recipients, want)
 	}
-	assertNoBccHeader(t, srv.Data())
+	raw := srv.Data()
+	assertNoBccHeader(t, raw, "To")
+	// copy@example.com is only an envelope recipient here, so it must not be
+	// mentioned by any header, under any name.
+	assertHeadersDoNotMention(t, raw, "copy@example.com")
 }
 
 func TestSend_WithoutBccUnchanged(t *testing.T) {
@@ -436,7 +491,7 @@ func TestSend_WithoutBccUnchanged(t *testing.T) {
 	}
 
 	raw := srv.Data()
-	assertNoBccHeader(t, raw)
+	assertNoBccHeader(t, raw, "To", "Cc")
 	for _, header := range []string{
 		"From: sender@example.com",
 		"To: customer@example.com",

@@ -1,5 +1,12 @@
 <script lang="ts">
-	import { invoicesApi, emailApi, ApiError, EmailBccCopyFailedWarning } from '$lib/api/client';
+	import {
+		invoicesApi,
+		emailApi,
+		ApiError,
+		EmailBccCopyFailedWarning,
+		EmailSentStatusNotUpdatedCode,
+		type EmailSentStatusNotUpdatedBody
+	} from '$lib/api/client';
 	import { onMount } from 'svelte';
 	import { toastSuccess, toastWarning } from '$lib/data/toast-state.svelte';
 
@@ -39,10 +46,12 @@
 		}
 	});
 
-	function isSentStatusNotUpdated(err: unknown): boolean {
-		if (!(err instanceof ApiError) || err.status !== 500) return false;
-		const body = err.body as Record<string, unknown> | undefined;
-		return body?.code === 'email_sent_status_not_updated';
+	// sentStatusNotUpdatedBody returns the typed 500 body when the email went out
+	// but the invoice could not be marked as sent, and null for every other error.
+	function sentStatusNotUpdatedBody(err: unknown): EmailSentStatusNotUpdatedBody | null {
+		if (!(err instanceof ApiError) || err.status !== 500) return null;
+		const body = err.body as EmailSentStatusNotUpdatedBody | undefined;
+		return body?.code === EmailSentStatusNotUpdatedCode ? body : null;
 	}
 
 	async function handleSubmit(event: SubmitEvent) {
@@ -72,8 +81,13 @@
 			}
 			onsuccess();
 		} catch (err: unknown) {
-			if (isSentStatusNotUpdated(err)) {
+			const notUpdated = sentStatusNotUpdatedBody(err);
+			if (notUpdated) {
 				// The email left, so resending would duplicate it; close and let the page reload.
+				if (notUpdated.warnings?.includes(EmailBccCopyFailedWarning)) {
+					// The invoice reached the customer, only the blind copy did not.
+					toastWarning('Faktura byla odeslána, ale skrytou kopii se nepodařilo doručit.');
+				}
 				toastWarning('Email byl odeslán, ale stav faktury se nepodařilo změnit na Odeslaná.');
 				onsuccess();
 				return;

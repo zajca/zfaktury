@@ -247,10 +247,10 @@ func sendWithClient(client *smtp.Client, from string, recipients, copies []strin
 	return copiesFailed, nil
 }
 
-// collectRecipients returns the envelope recipients the message names itself
-// (To, then Cc, then Bcc), deduplicated. The configured blind copies are not part
-// of this list: they are envelope-only recipients, so they cannot appear in a
-// message header, and configuredCopies decides which of them to add.
+// collectRecipients returns the envelope recipients whose refusal fails the
+// send (To, then Cc, then Bcc), deduplicated. configuredCopies returns the
+// best-effort copies from [smtp] bcc, which are deliberately not in this list:
+// their refusal only counts, it never aborts the transaction.
 func collectRecipients(msg EmailMessage) []string {
 	seen := make(map[string]struct{})
 	var all []string

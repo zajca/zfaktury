@@ -17,7 +17,8 @@ import (
 )
 
 // EmailSentStatusNotUpdatedCode is the error code returned when the email went
-// out but the invoice could not be marked as sent; clients must not resend.
+// out but the invoice could not be marked as sent; clients must not resend. The
+// body also carries warnings, so a refused configured blind copy is not lost.
 const EmailSentStatusNotUpdatedCode = "email_sent_status_not_updated"
 
 // EmailBccCopyFailedWarning is the warning returned when the message was

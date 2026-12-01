@@ -564,15 +564,11 @@ func TestEmailHandler_SendEmail_StatusUpdateFailureAfterSend(t *testing.T) {
 		t.Fatalf("status = %d, want 500, body = %s", rr.Code, rr.Body.String())
 	}
 
-	var resp map[string]string
-	if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
-		t.Fatalf("decoding response: %v", err)
-	}
-	if resp["code"] != EmailSentStatusNotUpdatedCode {
-		t.Errorf("code = %q, want %q", resp["code"], EmailSentStatusNotUpdatedCode)
-	}
-	if !strings.Contains(resp["error"], "email was sent") {
-		t.Errorf("error = %q, want it to say the email was sent", resp["error"])
+	// Assert the exact body: the warnings key must be absent, so a body that
+	// carries "warnings":null is a regression, not a tolerated answer.
+	want := `{"error":"email was sent, but updating the invoice status to sent failed","code":"email_sent_status_not_updated"}`
+	if got := strings.TrimSpace(rr.Body.String()); got != want {
+		t.Errorf("body = %s, want %s", got, want)
 	}
 }
 
@@ -685,14 +681,9 @@ func TestEmailHandler_SendEmail_StatusUpdateFailureKeepsCopyWarning(t *testing.T
 		t.Fatalf("status = %d, want 500, body = %s", rr.Code, rr.Body.String())
 	}
 
-	var resp sentStatusNotUpdatedResponse
-	if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
-		t.Fatalf("decoding response: %v", err)
-	}
-	if resp.Code != EmailSentStatusNotUpdatedCode {
-		t.Errorf("code = %q, want %q", resp.Code, EmailSentStatusNotUpdatedCode)
-	}
-	if strings.Join(resp.Warnings, ",") != EmailBccCopyFailedWarning {
-		t.Errorf("warnings = %v, want %q: a refused copy must not be lost when the status update fails", resp.Warnings, EmailBccCopyFailedWarning)
+	// Assert the exact body, so a lost or reshaped warning fails the test.
+	want := `{"error":"email was sent, but updating the invoice status to sent failed","code":"email_sent_status_not_updated","warnings":["bcc_copy_failed"]}`
+	if got := strings.TrimSpace(rr.Body.String()); got != want {
+		t.Errorf("body = %s, want %s: a refused copy must not be lost when the status update fails", got, want)
 	}
 }

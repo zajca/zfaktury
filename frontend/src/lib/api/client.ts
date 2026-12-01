@@ -496,6 +496,20 @@ export interface SendEmailResult {
 	warnings?: string[];
 }
 
+// EmailSentStatusNotUpdatedCode is the code of the 500 answer when the email
+// went out but the invoice could not be marked as sent. The client must not
+// resend.
+export const EmailSentStatusNotUpdatedCode = 'email_sent_status_not_updated';
+
+// EmailSentStatusNotUpdatedBody is that 500 body. It carries the same warning
+// codes as SendEmailResult, so a refused blind copy is not lost when the status
+// update fails. Warnings is absent when every recipient got the message.
+export interface EmailSentStatusNotUpdatedBody {
+	error: string;
+	code: string;
+	warnings?: string[];
+}
+
 // EmailBccCopyFailedWarning is the warning the backend returns when the relay
 // refused a configured blind copy, so the invoice itself still went out.
 export const EmailBccCopyFailedWarning = 'bcc_copy_failed';

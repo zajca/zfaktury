@@ -173,6 +173,96 @@ describe('SendEmailDialog', () => {
 		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
 	});
 
+	it('shows the copy warning beside the status warning when the status update fails', async () => {
+		const onsuccess = vi.fn();
+		renderWithDefaults({ onsuccess });
+
+		await waitFor(() => {
+			expect((screen.getByLabelText('Předmět') as HTMLInputElement).value).toBe(
+				'Faktura FV-2026-001'
+			);
+		});
+
+		mockFetch.mockResolvedValueOnce(
+			jsonResponse(
+				{
+					error: 'email was sent, but updating the invoice status to sent failed',
+					code: 'email_sent_status_not_updated',
+					warnings: ['bcc_copy_failed']
+				},
+				500
+			)
+		);
+
+		document.querySelectorAll('[required]').forEach((el) => el.removeAttribute('required'));
+
+		await fireEvent.click(screen.getByText('Odeslat'));
+
+		await waitFor(() => {
+			expect(toasts.filter((t) => t.type === 'warning')).toHaveLength(2);
+		});
+
+		expect(
+			toasts.some(
+				(t) =>
+					t.type === 'warning' &&
+					t.message === 'Faktura byla odeslána, ale skrytou kopii se nepodařilo doručit.'
+			)
+		).toBe(true);
+		expect(
+			toasts.some(
+				(t) =>
+					t.type === 'warning' &&
+					t.message === 'Email byl odeslán, ale stav faktury se nepodařilo změnit na Odeslaná.'
+			)
+		).toBe(true);
+		expect(onsuccess).toHaveBeenCalled();
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		expect(toasts.some((t) => t.type === 'success')).toBe(false);
+		expect(toasts.some((t) => t.type === 'error')).toBe(false);
+	});
+
+	it('shows only the status warning when the status update fails without a copy warning', async () => {
+		const onsuccess = vi.fn();
+		renderWithDefaults({ onsuccess });
+
+		await waitFor(() => {
+			expect((screen.getByLabelText('Předmět') as HTMLInputElement).value).toBe(
+				'Faktura FV-2026-001'
+			);
+		});
+
+		mockFetch.mockResolvedValueOnce(
+			jsonResponse(
+				{
+					error: 'email was sent, but updating the invoice status to sent failed',
+					code: 'email_sent_status_not_updated'
+				},
+				500
+			)
+		);
+
+		document.querySelectorAll('[required]').forEach((el) => el.removeAttribute('required'));
+
+		await fireEvent.click(screen.getByText('Odeslat'));
+
+		await waitFor(() => {
+			expect(
+				toasts.some(
+					(t) =>
+						t.type === 'warning' &&
+						t.message === 'Email byl odeslán, ale stav faktury se nepodařilo změnit na Odeslaná.'
+				)
+			).toBe(true);
+		});
+
+		expect(toasts.filter((t) => t.type === 'warning')).toHaveLength(1);
+		expect(onsuccess).toHaveBeenCalled();
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		expect(toasts.some((t) => t.type === 'error')).toBe(false);
+		expect(toasts.some((t) => t.type === 'success')).toBe(false);
+	});
+
 	it('displays error on failure', async () => {
 		renderWithDefaults();
 

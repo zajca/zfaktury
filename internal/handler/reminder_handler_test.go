@@ -92,16 +92,19 @@ func TestReminderHandler_SendReminder(t *testing.T) {
 		t.Fatalf("SendReminder status = %d, want %d, body = %s", w.Code, http.StatusCreated, w.Body.String())
 	}
 
+	// Read the body once: decoding from the recorder drains it, and the
+	// no-warnings-key assertion below compares the raw JSON.
+	body := w.Body.String()
 	var resp sendReminderResponse
-	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+	if err := json.NewDecoder(strings.NewReader(body)).Decode(&resp); err != nil {
 		t.Fatalf("decoding response: %v", err)
 	}
 
 	if len(resp.Warnings) != 0 {
 		t.Errorf("Warnings = %v, want none for a delivered reminder", resp.Warnings)
 	}
-	if strings.Contains(w.Body.String(), "warnings") {
-		t.Errorf("body = %s, want no warnings key", w.Body.String())
+	if strings.Contains(body, "warnings") {
+		t.Errorf("body = %s, want no warnings key", body)
 	}
 	if resp.Reminder.ID == 0 {
 		t.Error("expected non-zero reminder ID")

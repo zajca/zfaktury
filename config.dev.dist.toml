@@ -26,3 +26,4 @@
 host = "localhost"
 port = 1025
 from = "dev@zfaktury.local"
+# bcc = ["dev@zfaktury.local"]     # Also deliver every message to these addresses (envelope only, no Bcc header)

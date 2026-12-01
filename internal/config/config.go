@@ -33,6 +33,7 @@ const configTemplate = `# ZFaktury configuration
 # username = ""
 # password = ""
 # from = ""
+# bcc = ["me@example.com"]         # Also deliver every message to these addresses (envelope only, no Bcc header)
 
 # [fio]
 # api_token = ""
@@ -238,6 +239,10 @@ type SMTPConfig struct {
 	Username string `toml:"username"`
 	Password string `toml:"password"`
 	From     string `toml:"from"`
+	// Bcc lists extra envelope recipients every sent message is delivered to.
+	// The addresses never appear in a message header, so the other recipients
+	// cannot see them.
+	Bcc []string `toml:"bcc"`
 }
 
 // FIOConfig holds FIO Bank API settings.

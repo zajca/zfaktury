@@ -69,11 +69,11 @@ func (s *EmailSender) Send(ctx context.Context, msg EmailMessage) error {
 		return fmt.Errorf("email sender: building message: %w", err)
 	}
 
-	recipients := collectRecipients(msg)
+	recipients := collectRecipients(msg, s.cfg.Bcc...)
 	addr := fmt.Sprintf("%s:%d", s.cfg.Host, s.cfg.Port)
 
 	slog.Info("sending email",
-		"recipient_count", len(msg.To),
+		"recipient_count", len(recipients),
 		"subject", msg.Subject,
 		"smtp_host", s.cfg.Host,
 		"smtp_port", s.cfg.Port,
@@ -83,7 +83,7 @@ func (s *EmailSender) Send(ctx context.Context, msg EmailMessage) error {
 		return fmt.Errorf("email sender: %w", err)
 	}
 
-	slog.Info("email sent successfully", "recipient_count", len(msg.To), "subject", msg.Subject)
+	slog.Info("email sent successfully", "recipient_count", len(recipients), "subject", msg.Subject)
 	return nil
 }
 
@@ -187,12 +187,14 @@ func sendWithClient(client *smtp.Client, from string, recipients []string, raw [
 	return client.Quit()
 }
 
-// collectRecipients returns the combined envelope recipients (To + Cc + Bcc),
-// deduplicated.
-func collectRecipients(msg EmailMessage) []string {
+// collectRecipients returns the combined envelope recipients (To + Cc + Bcc plus
+// any extra configured addresses), deduplicated. The extra addresses are the
+// configured BCC list: they are only ever envelope recipients, never a message
+// header, so the visible recipients cannot see them.
+func collectRecipients(msg EmailMessage, extra ...string) []string {
 	seen := make(map[string]struct{})
 	var all []string
-	for _, list := range [][]string{msg.To, msg.Cc, msg.Bcc} {
+	for _, list := range [][]string{msg.To, msg.Cc, msg.Bcc, extra} {
 		for _, addr := range list {
 			if _, ok := seen[addr]; !ok {
 				seen[addr] = struct{}{}

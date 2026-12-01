@@ -28,7 +28,9 @@ export function newId(): string {
 	}
 
 	if (typeof cryptoApi?.getRandomValues !== 'function') {
-		throw new Error('This browser provides neither crypto.randomUUID nor crypto.getRandomValues');
+		throw new Error(
+			'Prohlížeč neposkytuje žádný zdroj náhodných čísel (crypto.randomUUID ani crypto.getRandomValues)'
+		);
 	}
 
 	return formatUuid(cryptoApi.getRandomValues(new Uint8Array(16)));

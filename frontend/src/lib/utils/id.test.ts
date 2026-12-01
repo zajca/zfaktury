@@ -65,10 +65,20 @@ describe('newId', () => {
 		expect(newId()).toBe('ffffffff-ffff-4fff-bfff-ffffffffffff');
 	});
 
+	it('clears the version and variant bits the fallback must not keep', () => {
+		setCryptoMethod('randomUUID', undefined);
+		setCryptoMethod('getRandomValues', (bytes: Uint8Array) => {
+			bytes.fill(0x00);
+			return bytes;
+		});
+
+		expect(newId()).toBe('00000000-0000-4000-8000-000000000000');
+	});
+
 	it('throws a clear error when no crypto randomness is available', () => {
 		setCryptoMethod('randomUUID', undefined);
 		setCryptoMethod('getRandomValues', undefined);
 
-		expect(() => newId()).toThrow(/neither crypto\.randomUUID nor crypto\.getRandomValues/);
+		expect(() => newId()).toThrow(/žádný zdroj náhodných čísel/);
 	});
 });

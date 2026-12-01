@@ -1,3 +1,5 @@
+import { newId } from '$lib/utils/id';
+
 export type ToastType = 'success' | 'error' | 'warning' | 'info';
 
 export interface Toast {
@@ -24,7 +26,7 @@ export function removeToast(id: string) {
 }
 
 function addToast(type: ToastType, message: string): string {
-	const id = crypto.randomUUID();
+	const id = newId();
 
 	// FIFO eviction
 	while (toasts.length >= MAX_TOASTS) {

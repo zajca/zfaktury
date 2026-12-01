@@ -1,3 +1,5 @@
+import { newId } from '$lib/utils/id';
+
 export type ToastType = 'success' | 'error' | 'warning' | 'info';
 
 export interface Toast {
@@ -10,7 +12,7 @@ export interface Toast {
 let toasts = $state<Toast[]>([]);
 
 export function addToast(message: string, type: ToastType = 'success', duration = 4000) {
-	const id = crypto.randomUUID();
+	const id = newId();
 	toasts.push({ id, type, message, duration });
 	setTimeout(() => removeToast(id), duration);
 }

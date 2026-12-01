@@ -346,6 +346,13 @@ func TestEmailHandler_SendEmail_InvalidRequestBody(t *testing.T) {
 // answers MAIL FROM with a permanent failure so that every send fails.
 func startFakeSMTP(t *testing.T, rejectMail bool, onData func()) (host string, port int) {
 	t.Helper()
+	return startFakeSMTPWithRejectedRcpt(t, rejectMail, "", onData)
+}
+
+// startFakeSMTPWithRejectedRcpt starts a loopback SMTP server that answers RCPT
+// TO with a permanent failure for the given mailbox and accepts every other one.
+func startFakeSMTPWithRejectedRcpt(t *testing.T, rejectMail bool, rejectedRcpt string, onData func()) (host string, port int) {
+	t.Helper()
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -359,7 +366,7 @@ func startFakeSMTP(t *testing.T, rejectMail bool, onData func()) (host string, p
 			if err != nil {
 				return
 			}
-			go serveFakeSMTP(conn, rejectMail, onData)
+			go serveFakeSMTP(conn, rejectMail, rejectedRcpt, onData)
 		}
 	}()
 
@@ -367,7 +374,7 @@ func startFakeSMTP(t *testing.T, rejectMail bool, onData func()) (host string, p
 	return "127.0.0.1", addr.Port
 }
 
-func serveFakeSMTP(conn net.Conn, rejectMail bool, onData func()) {
+func serveFakeSMTP(conn net.Conn, rejectMail bool, rejectedRcpt string, onData func()) {
 	defer func() { _ = conn.Close() }()
 	tp := textproto.NewConn(conn)
 	_ = tp.PrintfLine("220 fake ESMTP")
@@ -387,6 +394,10 @@ func serveFakeSMTP(conn net.Conn, rejectMail bool, onData func()) {
 			}
 			_ = tp.PrintfLine("250 ok")
 		case strings.HasPrefix(cmd, "RCPT"):
+			if rejectedRcpt != "" && strings.Contains(line, rejectedRcpt) {
+				_ = tp.PrintfLine("550 mailbox unavailable")
+				continue
+			}
 			_ = tp.PrintfLine("250 ok")
 		case strings.HasPrefix(cmd, "DATA"):
 			_ = tp.PrintfLine("354 go ahead")
@@ -559,5 +570,76 @@ func TestEmailHandler_SendEmail_FailedSendLeavesDraft(t *testing.T) {
 	}
 	if inv["sent_at"] != nil {
 		t.Errorf("sent_at = %v, want nil", inv["sent_at"])
+	}
+}
+
+// setupEmailCopyRouter wires the email handler to a fake SMTP server and a
+// configured blind copy, so a test can check how a refused copy is reported.
+// rejectedRcpt is the mailbox the relay refuses; empty means it accepts every one.
+func setupEmailCopyRouter(t *testing.T, rejectedRcpt string, onData func()) (*chi.Mux, int64) {
+	t.Helper()
+
+	host, port := startFakeSMTPWithRejectedRcpt(t, false, rejectedRcpt, onData)
+
+	db := testutil.NewTestDB(t)
+	invoiceRepo := repository.NewInvoiceRepository(db)
+	contactRepo := repository.NewContactRepository(db)
+	sequenceRepo := repository.NewSequenceRepository(db)
+	settingsRepo := repository.NewSettingsRepository(db)
+
+	contactSvc := service.NewContactService(contactRepo, nil, nil)
+	sequenceSvc := service.NewSequenceService(sequenceRepo, nil)
+	invoiceSvc := service.NewInvoiceService(invoiceRepo, contactSvc, sequenceSvc, nil)
+	settingsSvc := service.NewSettingsService(settingsRepo, nil)
+	sender := email.NewEmailSender(config.SMTPConfig{
+		Host: host,
+		Port: port,
+		From: "noreply@example.com",
+		Bcc:  []string{"copy@example.com"},
+	})
+
+	h := NewEmailHandler(invoiceSvc, settingsSvc, pdf.NewInvoicePDFGenerator(), isdoc.NewISDOCGenerator(), sender)
+
+	r := chi.NewRouter()
+	r.Mount("/api/v1/contacts", NewContactHandler(contactSvc).Routes())
+	r.Mount("/api/v1/invoices", NewInvoiceHandler(invoiceSvc, nil, nil, nil).Routes())
+	r.Post("/api/v1/invoices/{id}/send-email", h.SendEmail)
+
+	return r, testutil.SeedInvoiceSequence(t, db, "FV", 2026)
+}
+
+func TestEmailHandler_SendEmail_RefusedConfiguredCopyWarns(t *testing.T) {
+	var delivered atomic.Bool
+	r, seqID := setupEmailCopyRouter(t, "copy@example.com", func() { delivered.Store(true) })
+	invoiceID := createEmailTestInvoice(t, r, createEmailTestCustomer(t, r), seqID)
+
+	rr := sendTestEmail(t, r, invoiceID)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200, body = %s", rr.Code, rr.Body.String())
+	}
+
+	want := `{"status":"sent","warnings":["bcc_copy_failed"]}`
+	if got := strings.TrimSpace(rr.Body.String()); got != want {
+		t.Errorf("body = %s, want %s", got, want)
+	}
+	if !delivered.Load() {
+		t.Error("the relay never received the message although only the copy was refused")
+	}
+	if got := getInvoiceJSON(t, r, invoiceID)["status"]; got != "sent" {
+		t.Errorf("status = %v, want sent", got)
+	}
+}
+
+func TestEmailHandler_SendEmail_DeliveredCopyAddsNoWarning(t *testing.T) {
+	r, seqID := setupEmailCopyRouter(t, "", nil)
+	invoiceID := createEmailTestInvoice(t, r, createEmailTestCustomer(t, r), seqID)
+
+	rr := sendTestEmail(t, r, invoiceID)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200, body = %s", rr.Code, rr.Body.String())
+	}
+
+	if got := strings.TrimSpace(rr.Body.String()); got != `{"status":"sent"}` {
+		t.Errorf("body = %s, want {\"status\":\"sent\"}", got)
 	}
 }

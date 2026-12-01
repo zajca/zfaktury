@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { invoicesApi, emailApi, ApiError } from '$lib/api/client';
+	import { invoicesApi, emailApi, ApiError, EmailBccCopyFailedWarning } from '$lib/api/client';
 	import { onMount } from 'svelte';
 	import { toastSuccess, toastWarning } from '$lib/data/toast-state.svelte';
 
@@ -57,14 +57,19 @@
 		sending = true;
 
 		try {
-			await invoicesApi.sendEmail(invoiceId, {
+			const result = await invoicesApi.sendEmail(invoiceId, {
 				to,
 				subject,
 				body,
 				attach_pdf: attachPdf,
 				attach_isdoc: attachIsdoc
 			});
-			toastSuccess('Email odeslán');
+			if (result.warnings?.includes(EmailBccCopyFailedWarning)) {
+				// The invoice reached the customer, only the blind copy did not.
+				toastWarning('Faktura byla odeslána, ale skrytou kopii se nepodařilo doručit.');
+			} else {
+				toastSuccess('Email odeslán');
+			}
 			onsuccess();
 		} catch (err: unknown) {
 			if (isSentStatusNotUpdated(err)) {

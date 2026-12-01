@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"net"
 	"net/textproto"
 	"strings"
@@ -233,19 +234,27 @@ func TestEncodeHeader(t *testing.T) {
 
 // fakeSMTPServer is a loopback SMTP server that records the envelope recipients
 // and the message body of a send, so a test can inspect what the sender actually
-// put on the wire.
+// put on the wire. It can be told to refuse chosen recipients.
 type fakeSMTPServer struct {
 	host string
 	port int
 
 	mu         sync.Mutex
 	recipients []string
+	rejected   map[string]bool
 	data       []byte
 }
 
 // startFakeSMTPServer listens on an ephemeral loopback port. The port is never
 // 465 or 587, so the sender always uses the plain SMTP path.
 func startFakeSMTPServer(t *testing.T) *fakeSMTPServer {
+	t.Helper()
+	return startFakeSMTPServerRejecting(t)
+}
+
+// startFakeSMTPServerRejecting starts a fake server that answers 550 to every
+// RCPT TO naming one of the rejected mailboxes. Any other recipient is accepted.
+func startFakeSMTPServerRejecting(t *testing.T, rejected ...string) *fakeSMTPServer {
 	t.Helper()
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -254,7 +263,10 @@ func startFakeSMTPServer(t *testing.T) *fakeSMTPServer {
 	}
 	t.Cleanup(func() { _ = ln.Close() })
 
-	srv := &fakeSMTPServer{}
+	srv := &fakeSMTPServer{rejected: make(map[string]bool, len(rejected))}
+	for _, addr := range rejected {
+		srv.rejected[addr] = true
+	}
 	addr := ln.Addr().(*net.TCPAddr)
 	srv.host = addr.IP.String()
 	srv.port = addr.Port
@@ -286,7 +298,12 @@ func (s *fakeSMTPServer) serve(conn net.Conn) {
 		case strings.HasPrefix(upper, "EHLO"), strings.HasPrefix(upper, "HELO"):
 			_ = tp.PrintfLine("250 fake")
 		case strings.HasPrefix(upper, "RCPT"):
-			s.recordRecipient(line)
+			mailbox := mailboxFromRcptLine(line)
+			s.recordRecipient(mailbox)
+			if s.refuses(mailbox) {
+				_ = tp.PrintfLine("550 mailbox unavailable")
+				continue
+			}
 			_ = tp.PrintfLine("250 ok")
 		case strings.HasPrefix(upper, "DATA"):
 			_ = tp.PrintfLine("354 go ahead")
@@ -307,23 +324,34 @@ func (s *fakeSMTPServer) serve(conn net.Conn) {
 	}
 }
 
-// recordRecipient stores the mailbox of a "RCPT TO:<mailbox>" command as the
-// server received it.
-func (s *fakeSMTPServer) recordRecipient(line string) {
+// mailboxFromRcptLine returns the mailbox of a "RCPT TO:<mailbox>" command as the
+// server received it, without any RCPT parameters.
+func mailboxFromRcptLine(line string) string {
 	_, mailbox, found := strings.Cut(line, ":")
 	if !found {
-		return
+		return ""
 	}
 	mailbox = strings.TrimSpace(mailbox)
 	mailbox = strings.TrimPrefix(mailbox, "<")
 	mailbox = strings.TrimSuffix(mailbox, ">")
-	// Some clients append RCPT parameters after the mailbox.
 	if before, _, found := strings.Cut(mailbox, " "); found {
 		mailbox = before
 	}
+	return mailbox
+}
+
+// recordRecipient stores a mailbox as the server received it.
+func (s *fakeSMTPServer) recordRecipient(mailbox string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.recipients = append(s.recipients, mailbox)
+}
+
+// refuses reports whether the server was told to answer 550 for this mailbox.
+func (s *fakeSMTPServer) refuses(mailbox string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.rejected[mailbox]
 }
 
 func (s *fakeSMTPServer) Recipients() []string {
@@ -501,5 +529,215 @@ func TestSend_WithoutBccUnchanged(t *testing.T) {
 		if !strings.Contains(string(raw), header) {
 			t.Errorf("raw message lacks header %q", header)
 		}
+	}
+}
+
+func TestConfiguredCopies(t *testing.T) {
+	tests := []struct {
+		name string
+		msg  EmailMessage
+		cfg  []string
+		want []string
+	}{
+		{
+			name: "no configured addresses yields no copies",
+			msg:  EmailMessage{To: []string{"customer@example.com"}},
+		},
+		{
+			name: "configured address is a copy",
+			msg:  EmailMessage{To: []string{"customer@example.com"}},
+			cfg:  []string{"copy@example.com"},
+			want: []string{"copy@example.com"},
+		},
+		{
+			name: "duplicate configured addresses keep their first position",
+			msg:  EmailMessage{To: []string{"customer@example.com"}},
+			cfg:  []string{"copy@example.com", "copy@example.com"},
+			want: []string{"copy@example.com"},
+		},
+		{
+			name: "configured address that is also in To is primary",
+			msg:  EmailMessage{To: []string{"copy@example.com"}},
+			cfg:  []string{"copy@example.com", "copy@example.com", "other@example.com"},
+			want: []string{"other@example.com"},
+		},
+		{
+			name: "configured address that is also in Cc is primary",
+			msg:  EmailMessage{To: []string{"customer@example.com"}, Cc: []string{"copy@example.com"}},
+			cfg:  []string{"copy@example.com"},
+		},
+		{
+			name: "configured address that is also in Bcc is primary",
+			msg:  EmailMessage{To: []string{"customer@example.com"}, Bcc: []string{"copy@example.com"}},
+			cfg:  []string{"copy@example.com"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := configuredCopies(tt.msg, tt.cfg...)
+			if strings.Join(got, ",") != strings.Join(tt.want, ",") {
+				t.Errorf("configuredCopies() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestSendWithReport_RefusedConfiguredCopyStillDelivers(t *testing.T) {
+	srv := startFakeSMTPServerRejecting(t, "copy@example.com")
+	s := NewEmailSender(config.SMTPConfig{
+		Host: srv.host,
+		Port: srv.port,
+		From: "sender@example.com",
+		Bcc:  []string{"copy@example.com"},
+	})
+
+	report, err := s.SendWithReport(context.Background(), EmailMessage{
+		To:       []string{"customer@example.com"},
+		Cc:       []string{"accounting@example.com"},
+		Subject:  "Invoice 2026-004",
+		BodyText: "Text body",
+		BodyHTML: "<p>HTML body</p>",
+	})
+	if err != nil {
+		t.Fatalf("SendWithReport() error = %v, want nil for a refused copy", err)
+	}
+	if report.CopiesFailed != 1 {
+		t.Errorf("report.CopiesFailed = %d, want 1", report.CopiesFailed)
+	}
+
+	recipients := srv.Recipients()
+	want := []string{"customer@example.com", "accounting@example.com", "copy@example.com"}
+	if strings.Join(recipients, ",") != strings.Join(want, ",") {
+		t.Errorf("envelope recipients = %v, want %v", recipients, want)
+	}
+
+	raw := srv.Data()
+	if len(raw) == 0 {
+		t.Fatal("the message body never reached the relay although only a copy was refused")
+	}
+	if !strings.Contains(string(raw), "To: customer@example.com") {
+		t.Errorf("received message lacks the customer header: %q", string(raw))
+	}
+	assertNoBccHeader(t, raw, "To", "Cc")
+	assertHeadersDoNotMention(t, raw, "copy@example.com")
+}
+
+func TestSendWithReport_RefusedPrimaryRecipientFails(t *testing.T) {
+	srv := startFakeSMTPServerRejecting(t, "customer@example.com")
+	s := NewEmailSender(config.SMTPConfig{
+		Host: srv.host,
+		Port: srv.port,
+		From: "sender@example.com",
+		Bcc:  []string{"copy@example.com"},
+	})
+
+	report, err := s.SendWithReport(context.Background(), EmailMessage{
+		To:       []string{"customer@example.com"},
+		Subject:  "Invoice 2026-005",
+		BodyText: "Text body",
+		BodyHTML: "<p>HTML body</p>",
+	})
+	if err == nil {
+		t.Fatal("SendWithReport() error = nil, want an error for a refused To recipient")
+	}
+	if report.CopiesFailed != 0 {
+		t.Errorf("report.CopiesFailed = %d, want 0", report.CopiesFailed)
+	}
+	if strings.Contains(err.Error(), "customer@example.com") {
+		t.Errorf("error names the refused address: %v", err)
+	}
+	if !strings.Contains(err.Error(), "RCPT TO #1") {
+		t.Errorf("error does not name the refused recipient by position: %v", err)
+	}
+	if raw := srv.Data(); len(raw) != 0 {
+		t.Errorf("the message body reached the relay although a primary recipient was refused: %q", string(raw))
+	}
+}
+
+func TestSendWithReport_ConfiguredCopyThatIsAlsoToIsPrimary(t *testing.T) {
+	srv := startFakeSMTPServerRejecting(t, "customer@example.com")
+	s := NewEmailSender(config.SMTPConfig{
+		Host: srv.host,
+		Port: srv.port,
+		From: "sender@example.com",
+		Bcc:  []string{"customer@example.com"},
+	})
+
+	report, err := s.SendWithReport(context.Background(), EmailMessage{
+		To:       []string{"customer@example.com"},
+		Subject:  "Invoice 2026-006",
+		BodyText: "Text body",
+		BodyHTML: "<p>HTML body</p>",
+	})
+	if err == nil {
+		t.Fatal("SendWithReport() error = nil, want an error: a To address stays fatal even when the config names it as a copy")
+	}
+	if report.CopiesFailed != 0 {
+		t.Errorf("report.CopiesFailed = %d, want 0", report.CopiesFailed)
+	}
+	if strings.Contains(err.Error(), "customer@example.com") {
+		t.Errorf("error names the refused address: %v", err)
+	}
+	if raw := srv.Data(); len(raw) != 0 {
+		t.Errorf("the message body reached the relay although the primary recipient was refused: %q", string(raw))
+	}
+}
+
+func TestSend_StillReportsARefusedCopyAsSuccess(t *testing.T) {
+	srv := startFakeSMTPServerRejecting(t, "copy@example.com")
+	s := NewEmailSender(config.SMTPConfig{
+		Host: srv.host,
+		Port: srv.port,
+		From: "sender@example.com",
+		Bcc:  []string{"copy@example.com"},
+	})
+
+	err := s.Send(context.Background(), EmailMessage{
+		To:       []string{"customer@example.com"},
+		Subject:  "Invoice 2026-007",
+		BodyText: "Text body",
+		BodyHTML: "<p>HTML body</p>",
+	})
+	if err != nil {
+		t.Fatalf("Send() error = %v, want nil for a refused copy", err)
+	}
+	if len(srv.Data()) == 0 {
+		t.Fatal("the message body never reached the relay")
+	}
+}
+
+func TestSendWithReport_RefusedCopyIsLoggedWithoutTheAddress(t *testing.T) {
+	var logged bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	srv := startFakeSMTPServerRejecting(t, "copy@example.com")
+	s := NewEmailSender(config.SMTPConfig{
+		Host: srv.host,
+		Port: srv.port,
+		From: "sender@example.com",
+		Bcc:  []string{"copy@example.com"},
+	})
+
+	if _, err := s.SendWithReport(context.Background(), EmailMessage{
+		To:       []string{"customer@example.com"},
+		Subject:  "Invoice 2026-008",
+		BodyText: "Text body",
+		BodyHTML: "<p>HTML body</p>",
+	}); err != nil {
+		t.Fatalf("SendWithReport() error = %v, want nil for a refused copy", err)
+	}
+
+	warnings := logged.String()
+	if !strings.Contains(warnings, "level=WARN") {
+		t.Errorf("no warning was logged for the refused copy: %q", warnings)
+	}
+	if !strings.Contains(warnings, "copies_failed=1") {
+		t.Errorf("the warning does not carry the failure count: %q", warnings)
+	}
+	if strings.Contains(warnings, "copy@example.com") {
+		t.Errorf("the warning names the refused copy address: %q", warnings)
 	}
 }

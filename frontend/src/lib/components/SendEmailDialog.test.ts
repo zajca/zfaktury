@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/svelte';
 import SendEmailDialog from './SendEmailDialog.svelte';
+import { toasts, clearAllToasts } from '$lib/data/toast-state.svelte';
 
 const mockFetch = vi.fn();
 vi.stubGlobal('fetch', mockFetch);
@@ -22,10 +23,12 @@ const defaultDefaults = {
 
 beforeEach(() => {
 	mockFetch.mockReset();
+	clearAllToasts();
 });
 
 afterEach(() => {
 	cleanup();
+	clearAllToasts();
 });
 
 const defaultProps = {
@@ -111,6 +114,62 @@ describe('SendEmailDialog', () => {
 		expect(sentBody.attach_isdoc).toBe(false);
 		expect(sentBody.to).toBe('zakaznik@example.com');
 		expect(sentBody.subject).toBe('Faktura FV-2026-001');
+	});
+
+	it('shows a warning toast when the blind copy failed', async () => {
+		const onsuccess = vi.fn();
+		renderWithDefaults({ onsuccess });
+
+		await waitFor(() => {
+			expect((screen.getByLabelText('Předmět') as HTMLInputElement).value).toBe(
+				'Faktura FV-2026-001'
+			);
+		});
+
+		mockFetch.mockResolvedValueOnce(
+			jsonResponse({ status: 'sent', warnings: ['bcc_copy_failed'] })
+		);
+
+		document.querySelectorAll('[required]').forEach((el) => el.removeAttribute('required'));
+
+		await fireEvent.click(screen.getByText('Odeslat'));
+
+		await waitFor(() => {
+			expect(
+				toasts.some(
+					(t) =>
+						t.type === 'warning' &&
+						t.message === 'Faktura byla odeslána, ale skrytou kopii se nepodařilo doručit.'
+				)
+			).toBe(true);
+		});
+
+		expect(onsuccess).toHaveBeenCalled();
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		expect(toasts.some((t) => t.type === 'error')).toBe(false);
+	});
+
+	it('shows a success toast when the send reports no warning', async () => {
+		renderWithDefaults();
+
+		await waitFor(() => {
+			expect((screen.getByLabelText('Předmět') as HTMLInputElement).value).toBe(
+				'Faktura FV-2026-001'
+			);
+		});
+
+		mockFetch.mockResolvedValueOnce(jsonResponse({ status: 'sent' }));
+
+		document.querySelectorAll('[required]').forEach((el) => el.removeAttribute('required'));
+
+		await fireEvent.click(screen.getByText('Odeslat'));
+
+		await waitFor(() => {
+			expect(toasts.some((t) => t.type === 'success' && t.message === 'Email odeslán')).toBe(true);
+		});
+
+		expect(toasts.some((t) => t.type === 'warning')).toBe(false);
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
 	});
 
 	it('displays error on failure', async () => {

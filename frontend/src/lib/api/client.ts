@@ -461,7 +461,7 @@ export const invoicesApi = {
 		id: number,
 		data: { to: string; subject: string; body: string; attach_pdf: boolean; attach_isdoc: boolean }
 	) {
-		return post<{ status: string }>(`/invoices/${id}/send-email`, data);
+		return post<SendEmailResult>(`/invoices/${id}/send-email`, data);
 	},
 
 	async exportIsdocBatch(invoiceIds: number[]): Promise<Blob> {
@@ -488,6 +488,17 @@ export interface EmailDefaults {
 	subject: string;
 	body: string;
 }
+
+// SendEmailResult is the answer of POST /invoices/{id}/send-email. A warning
+// means the message went out but not everything about the send succeeded.
+export interface SendEmailResult {
+	status: string;
+	warnings?: string[];
+}
+
+// EmailBccCopyFailedWarning is the warning the backend returns when the relay
+// refused a configured blind copy, so the invoice itself still went out.
+export const EmailBccCopyFailedWarning = 'bcc_copy_failed';
 
 export const emailApi = {
 	getDefaults(invoiceNumber: string) {

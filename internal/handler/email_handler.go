@@ -75,6 +75,15 @@ type sendEmailResponse struct {
 	Warnings []string `json:"warnings,omitempty"`
 }
 
+// sentStatusNotUpdatedResponse is the 500 body when the email went out but the
+// invoice could not be marked as sent. Warnings is absent when every recipient
+// got the message.
+type sentStatusNotUpdatedResponse struct {
+	Error    string   `json:"error"`
+	Code     string   `json:"code"`
+	Warnings []string `json:"warnings,omitempty"`
+}
+
 // GetDefaults handles GET /api/v1/email/defaults?invoice_number=XXX.
 func (h *EmailHandler) GetDefaults(w http.ResponseWriter, r *http.Request) {
 	invoiceNumber := r.URL.Query().Get("invoice_number")
@@ -285,9 +294,10 @@ func (h *EmailHandler) SendEmail(w http.ResponseWriter, r *http.Request) {
 	if invoice.Status == domain.InvoiceStatusDraft {
 		if err := h.invoiceSvc.MarkAsSent(r.Context(), id); err != nil {
 			slog.Error("invoice email sent but status update failed", "error", err, "id", id)
-			respondJSON(w, http.StatusInternalServerError, map[string]string{
-				"error": "email was sent, but updating the invoice status to sent failed",
-				"code":  EmailSentStatusNotUpdatedCode,
+			respondJSON(w, http.StatusInternalServerError, sentStatusNotUpdatedResponse{
+				Error:    "email was sent, but updating the invoice status to sent failed",
+				Code:     EmailSentStatusNotUpdatedCode,
+				Warnings: warnings,
 			})
 			return
 		}

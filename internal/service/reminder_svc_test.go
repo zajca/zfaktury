@@ -71,15 +71,16 @@ func (m *mockSettingsReader) Get(_ context.Context, key string) (string, error) 
 // mockEmailSender is a test double for reminderEmailSender.
 type mockEmailSender struct {
 	sentMessages []email.EmailMessage
+	report       email.SendReport
 	err          error
 }
 
-func (m *mockEmailSender) Send(_ context.Context, msg email.EmailMessage) error {
+func (m *mockEmailSender) SendWithReport(_ context.Context, msg email.EmailMessage) (email.SendReport, error) {
 	if m.err != nil {
-		return m.err
+		return email.SendReport{}, m.err
 	}
 	m.sentMessages = append(m.sentMessages, msg)
-	return nil
+	return m.report, nil
 }
 
 func makeOverdueInvoice() *domain.Invoice {
@@ -109,7 +110,7 @@ func TestReminderService_SendReminder_Success(t *testing.T) {
 	svc := NewReminderService(reminderRepo, invoiceRepo, emailSender, &mockSettingsReader{settings: map[string]string{"company_name": "Jan Novak"}})
 	ctx := context.Background()
 
-	rem, err := svc.SendReminder(ctx, 1)
+	rem, _, err := svc.SendReminder(ctx, 1)
 	if err != nil {
 		t.Fatalf("SendReminder() error: %v", err)
 	}
@@ -147,7 +148,7 @@ func TestReminderService_SendReminder_EscalatesLevel(t *testing.T) {
 	ctx := context.Background()
 
 	// First reminder: level 1.
-	rem1, err := svc.SendReminder(ctx, 1)
+	rem1, _, err := svc.SendReminder(ctx, 1)
 	if err != nil {
 		t.Fatalf("first SendReminder() error: %v", err)
 	}
@@ -156,7 +157,7 @@ func TestReminderService_SendReminder_EscalatesLevel(t *testing.T) {
 	}
 
 	// Second reminder: level 2.
-	rem2, err := svc.SendReminder(ctx, 1)
+	rem2, _, err := svc.SendReminder(ctx, 1)
 	if err != nil {
 		t.Fatalf("second SendReminder() error: %v", err)
 	}
@@ -165,7 +166,7 @@ func TestReminderService_SendReminder_EscalatesLevel(t *testing.T) {
 	}
 
 	// Third reminder: level 3.
-	rem3, err := svc.SendReminder(ctx, 1)
+	rem3, _, err := svc.SendReminder(ctx, 1)
 	if err != nil {
 		t.Fatalf("third SendReminder() error: %v", err)
 	}
@@ -174,7 +175,7 @@ func TestReminderService_SendReminder_EscalatesLevel(t *testing.T) {
 	}
 
 	// Fourth reminder: still level 3 (capped).
-	rem4, err := svc.SendReminder(ctx, 1)
+	rem4, _, err := svc.SendReminder(ctx, 1)
 	if err != nil {
 		t.Fatalf("fourth SendReminder() error: %v", err)
 	}
@@ -199,7 +200,7 @@ func TestReminderService_SendReminder_NotOverdue(t *testing.T) {
 	svc := NewReminderService(reminderRepo, invoiceRepo, emailSender, &mockSettingsReader{settings: map[string]string{"company_name": "Test"}})
 	ctx := context.Background()
 
-	_, err := svc.SendReminder(ctx, 1)
+	_, _, err := svc.SendReminder(ctx, 1)
 	if err == nil {
 		t.Fatal("expected error for non-overdue invoice")
 	}
@@ -218,7 +219,7 @@ func TestReminderService_SendReminder_NoEmail(t *testing.T) {
 	svc := NewReminderService(reminderRepo, invoiceRepo, emailSender, &mockSettingsReader{settings: map[string]string{"company_name": "Test"}})
 	ctx := context.Background()
 
-	_, err := svc.SendReminder(ctx, 1)
+	_, _, err := svc.SendReminder(ctx, 1)
 	if err == nil {
 		t.Fatal("expected error for missing email")
 	}
@@ -236,7 +237,7 @@ func TestReminderService_SendReminder_EmailError(t *testing.T) {
 	svc := NewReminderService(reminderRepo, invoiceRepo, emailSender, &mockSettingsReader{settings: map[string]string{"company_name": "Test"}})
 	ctx := context.Background()
 
-	_, err := svc.SendReminder(ctx, 1)
+	_, _, err := svc.SendReminder(ctx, 1)
 	if err == nil {
 		t.Fatal("expected error when email sending fails")
 	}
@@ -244,6 +245,33 @@ func TestReminderService_SendReminder_EmailError(t *testing.T) {
 	// Should not have recorded the reminder.
 	if len(reminderRepo.reminders) != 0 {
 		t.Error("reminder should not be saved when email fails")
+	}
+}
+
+func TestReminderService_SendReminder_ReportsRefusedCopy(t *testing.T) {
+	reminderRepo := &mockReminderRepo{}
+	inv := makeOverdueInvoice()
+	invoiceRepo := &mockInvoiceRepo{invoice: inv}
+	emailSender := &mockEmailSender{report: email.SendReport{CopiesFailed: 1}}
+
+	svc := NewReminderService(reminderRepo, invoiceRepo, emailSender, &mockSettingsReader{settings: map[string]string{"company_name": "Test"}})
+	ctx := context.Background()
+
+	rem, report, err := svc.SendReminder(ctx, 1)
+	if err != nil {
+		t.Fatalf("SendReminder() error = %v, want nil when only a configured copy is refused", err)
+	}
+	if report.CopiesFailed != 1 {
+		t.Errorf("report.CopiesFailed = %d, want 1", report.CopiesFailed)
+	}
+	if rem == nil || rem.ID == 0 {
+		t.Fatal("the reminder was not recorded although the customer got the email")
+	}
+	if len(reminderRepo.reminders) != 1 {
+		t.Errorf("recorded reminders = %d, want 1", len(reminderRepo.reminders))
+	}
+	if len(emailSender.sentMessages) != 1 {
+		t.Errorf("sent emails = %d, want 1", len(emailSender.sentMessages))
 	}
 }
 
@@ -257,7 +285,7 @@ func TestReminderService_SendReminder_SentAndPastDue(t *testing.T) {
 	svc := NewReminderService(reminderRepo, invoiceRepo, emailSender, &mockSettingsReader{settings: map[string]string{"company_name": "Test"}})
 	ctx := context.Background()
 
-	rem, err := svc.SendReminder(ctx, 1)
+	rem, _, err := svc.SendReminder(ctx, 1)
 	if err != nil {
 		t.Fatalf("SendReminder() error: %v", err)
 	}

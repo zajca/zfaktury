@@ -430,6 +430,27 @@ func setupEmailStatusRouterWithHook(t *testing.T, rejectMail bool, onData func()
 	t.Helper()
 
 	host, port := startFakeSMTP(t, rejectMail, onData)
+	return buildEmailStatusRouter(t, config.SMTPConfig{Host: host, Port: port, From: "noreply@example.com"})
+}
+
+// setupEmailStatusRouterWithRefusedCopy is setupEmailStatusRouterWithHook with a
+// configured blind copy that the relay refuses.
+func setupEmailStatusRouterWithRefusedCopy(t *testing.T, onData func()) (*chi.Mux, *service.InvoiceService, int64) {
+	t.Helper()
+
+	host, port := startFakeSMTPWithRejectedRcpt(t, false, "copy@example.com", onData)
+	return buildEmailStatusRouter(t, config.SMTPConfig{
+		Host: host,
+		Port: port,
+		From: "noreply@example.com",
+		Bcc:  []string{"copy@example.com"},
+	})
+}
+
+// buildEmailStatusRouter wires the email handler to a sender with the given config
+// and returns the router, the invoice service and a seeded sequence ID.
+func buildEmailStatusRouter(t *testing.T, senderCfg config.SMTPConfig) (*chi.Mux, *service.InvoiceService, int64) {
+	t.Helper()
 
 	db := testutil.NewTestDB(t)
 	invoiceRepo := repository.NewInvoiceRepository(db)
@@ -441,7 +462,7 @@ func setupEmailStatusRouterWithHook(t *testing.T, rejectMail bool, onData func()
 	sequenceSvc := service.NewSequenceService(sequenceRepo, nil)
 	invoiceSvc := service.NewInvoiceService(invoiceRepo, contactSvc, sequenceSvc, nil)
 	settingsSvc := service.NewSettingsService(settingsRepo, nil)
-	sender := email.NewEmailSender(config.SMTPConfig{Host: host, Port: port, From: "noreply@example.com"})
+	sender := email.NewEmailSender(senderCfg)
 
 	h := NewEmailHandler(invoiceSvc, settingsSvc, pdf.NewInvoicePDFGenerator(), isdoc.NewISDOCGenerator(), sender)
 
@@ -641,5 +662,37 @@ func TestEmailHandler_SendEmail_DeliveredCopyAddsNoWarning(t *testing.T) {
 
 	if got := strings.TrimSpace(rr.Body.String()); got != `{"status":"sent"}` {
 		t.Errorf("body = %s, want {\"status\":\"sent\"}", got)
+	}
+}
+
+func TestEmailHandler_SendEmail_StatusUpdateFailureKeepsCopyWarning(t *testing.T) {
+	var deliveredInvoiceID atomic.Int64
+	var invoiceSvc atomic.Pointer[service.InvoiceService]
+	// The invoice leaves draft while the message is being delivered, so
+	// MarkAsSent fails after the email went out.
+	onData := func() {
+		if err := invoiceSvc.Load().MarkAsSent(context.Background(), deliveredInvoiceID.Load()); err != nil {
+			t.Errorf("marking sent during delivery: %v", err)
+		}
+	}
+	r, svc, seqID := setupEmailStatusRouterWithRefusedCopy(t, onData)
+	invoiceSvc.Store(svc)
+	invoiceID := createEmailTestInvoice(t, r, createEmailTestCustomer(t, r), seqID)
+	deliveredInvoiceID.Store(invoiceID)
+
+	rr := sendTestEmail(t, r, invoiceID)
+	if rr.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500, body = %s", rr.Code, rr.Body.String())
+	}
+
+	var resp sentStatusNotUpdatedResponse
+	if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
+		t.Fatalf("decoding response: %v", err)
+	}
+	if resp.Code != EmailSentStatusNotUpdatedCode {
+		t.Errorf("code = %q, want %q", resp.Code, EmailSentStatusNotUpdatedCode)
+	}
+	if strings.Join(resp.Warnings, ",") != EmailBccCopyFailedWarning {
+		t.Errorf("warnings = %v, want %q: a refused copy must not be lost when the status update fails", resp.Warnings, EmailBccCopyFailedWarning)
 	}
 }

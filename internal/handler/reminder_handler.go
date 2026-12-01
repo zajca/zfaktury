@@ -56,6 +56,13 @@ func reminderFromDomain(r *domain.PaymentReminder) reminderResponse {
 	}
 }
 
+// sendReminderResponse is the response for POST /{invoiceID}/remind. Warnings is
+// absent when every recipient got the message.
+type sendReminderResponse struct {
+	Reminder reminderResponse `json:"reminder"`
+	Warnings []string         `json:"warnings,omitempty"`
+}
+
 func parseInvoiceID(r *http.Request) (int64, error) {
 	idStr := chi.URLParam(r, "id")
 	return strconv.ParseInt(idStr, 10, 64)
@@ -69,7 +76,7 @@ func (h *ReminderHandler) SendReminder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	reminder, err := h.svc.SendReminder(r.Context(), invoiceID)
+	reminder, report, err := h.svc.SendReminder(r.Context(), invoiceID)
 	if err != nil {
 		slog.Error("failed to send payment reminder", "invoice_id", invoiceID, "error", err)
 		switch {
@@ -83,7 +90,16 @@ func (h *ReminderHandler) SendReminder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	respondJSON(w, http.StatusCreated, reminderFromDomain(reminder))
+	// A refused configured blind copy is not fatal: the reminder still went out.
+	var warnings []string
+	if report.CopiesFailed > 0 {
+		warnings = append(warnings, EmailBccCopyFailedWarning)
+	}
+
+	respondJSON(w, http.StatusCreated, sendReminderResponse{
+		Reminder: reminderFromDomain(reminder),
+		Warnings: warnings,
+	})
 }
 
 // ListReminders handles GET /{invoiceID}/reminders.

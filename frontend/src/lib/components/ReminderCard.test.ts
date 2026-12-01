@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/svelte';
 import ReminderCard from './ReminderCard.svelte';
+import { toasts, clearAllToasts } from '$lib/data/toast-state.svelte';
 
 const mockFetch = vi.fn();
 vi.stubGlobal('fetch', mockFetch);
@@ -38,10 +39,12 @@ const sampleReminders = [
 
 beforeEach(() => {
 	mockFetch.mockReset();
+	clearAllToasts();
 });
 
 afterEach(() => {
 	cleanup();
+	clearAllToasts();
 });
 
 describe('ReminderCard', () => {
@@ -117,7 +120,7 @@ describe('ReminderCard', () => {
 
 		// Mock send response + reload response
 		const newReminder = sampleReminders[0];
-		mockFetch.mockResolvedValueOnce(jsonResponse(newReminder));
+		mockFetch.mockResolvedValueOnce(jsonResponse({ reminder: newReminder }));
 		mockFetch.mockResolvedValueOnce(jsonResponse([newReminder]));
 
 		await fireEvent.click(screen.getByText('Odeslat upomínku'));
@@ -136,6 +139,66 @@ describe('ReminderCard', () => {
 		await waitFor(() => {
 			expect(screen.getByText('Upomínka #1')).toBeInTheDocument();
 		});
+	});
+
+	it('shows a warning toast when the blind copy failed', async () => {
+		mockFetch.mockResolvedValueOnce(jsonResponse([]));
+
+		render(ReminderCard, { props: { invoiceId: 42, invoiceStatus: 'overdue' } });
+
+		await waitFor(() => {
+			expect(screen.getByText('0')).toBeInTheDocument();
+		});
+
+		await fireEvent.click(screen.getByTestId('reminder-header'));
+
+		const newReminder = sampleReminders[0];
+		mockFetch.mockResolvedValueOnce(
+			jsonResponse({ reminder: newReminder, warnings: ['bcc_copy_failed'] })
+		);
+		mockFetch.mockResolvedValueOnce(jsonResponse([newReminder]));
+
+		await fireEvent.click(screen.getByText('Odeslat upomínku'));
+
+		await waitFor(() => {
+			expect(
+				toasts.some(
+					(t) =>
+						t.type === 'warning' &&
+						t.message === 'Upomínka byla odeslána, ale skrytou kopii se nepodařilo doručit.'
+				)
+			).toBe(true);
+		});
+
+		// The list is still reloaded after the warning.
+		await waitFor(() => {
+			expect(screen.getByText('Upomínka #1')).toBeInTheDocument();
+		});
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		expect(toasts.some((t) => t.type === 'error')).toBe(false);
+	});
+
+	it('shows no warning toast when the copy was delivered', async () => {
+		mockFetch.mockResolvedValueOnce(jsonResponse([]));
+
+		render(ReminderCard, { props: { invoiceId: 42, invoiceStatus: 'overdue' } });
+
+		await waitFor(() => {
+			expect(screen.getByText('0')).toBeInTheDocument();
+		});
+
+		await fireEvent.click(screen.getByTestId('reminder-header'));
+
+		const newReminder = sampleReminders[0];
+		mockFetch.mockResolvedValueOnce(jsonResponse({ reminder: newReminder }));
+		mockFetch.mockResolvedValueOnce(jsonResponse([newReminder]));
+
+		await fireEvent.click(screen.getByText('Odeslat upomínku'));
+
+		await waitFor(() => {
+			expect(screen.getByText('Upomínka #1')).toBeInTheDocument();
+		});
+		expect(toasts.some((t) => t.type === 'warning')).toBe(false);
 	});
 
 	it('shows error message on API failure', async () => {

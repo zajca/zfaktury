@@ -84,14 +84,14 @@ func TestCollectRecipients(t *testing.T) {
 	}
 }
 
-func TestCollectRecipients_ExtraDeduplicated(t *testing.T) {
+func TestCollectRecipients_DeduplicatesBcc(t *testing.T) {
 	msg := EmailMessage{
-		To: []string{"a@example.com"},
-		Cc: []string{"c@example.com"},
+		To:  []string{"a@example.com"},
+		Bcc: []string{"c@example.com", "a@example.com"},
 	}
-	recipients := collectRecipients(msg, []string{"c@example.com", "extra@example.com", "extra@example.com"}...)
+	recipients := collectRecipients(msg)
 
-	want := []string{"a@example.com", "c@example.com", "extra@example.com"}
+	want := []string{"a@example.com", "c@example.com"}
 	if strings.Join(recipients, ",") != strings.Join(want, ",") {
 		t.Errorf("collectRecipients() = %v, want %v", recipients, want)
 	}

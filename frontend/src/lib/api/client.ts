@@ -1011,9 +1011,16 @@ export interface PaymentReminder {
 	created_at: string;
 }
 
+// RemindResult is the answer of POST /invoices/{id}/remind. A warning means the
+// reminder went out but not everything about the send succeeded.
+export interface RemindResult {
+	reminder: PaymentReminder;
+	warnings?: string[];
+}
+
 export const remindersApi = {
 	sendReminder(invoiceId: number) {
-		return post<PaymentReminder>(`/invoices/${invoiceId}/remind`, {});
+		return post<RemindResult>(`/invoices/${invoiceId}/remind`, {});
 	},
 
 	listReminders(invoiceId: number) {

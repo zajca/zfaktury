@@ -146,6 +146,7 @@ describe('SendEmailDialog', () => {
 
 		expect(onsuccess).toHaveBeenCalled();
 		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		expect(toasts.some((t) => t.type === 'success')).toBe(false);
 		expect(toasts.some((t) => t.type === 'error')).toBe(false);
 	});
 

@@ -70,10 +70,10 @@ func (s *EmailSender) Send(ctx context.Context, msg EmailMessage) error {
 // SendWithReport delivers the message via SMTP and reports how many configured
 // blind copies the relay refused.
 //
-// A recipient the caller put in To, Cc or Bcc is fatal when the relay refuses it,
-// so the send fails before DATA exactly as before. An address from the configured
-// [smtp] bcc list is best effort: a refusal is counted in the report, never logged
-// with the address, and the message still goes to the visible recipients.
+// A recipient the caller put in To, Cc or Bcc is fatal when the relay refuses it:
+// a refusal fails the send before DATA. An address from the configured [smtp] bcc
+// list is best effort: a refusal is counted in the report, never logged with the
+// address, and the message still goes to the visible recipients.
 //
 // It checks ctx for cancellation before dialing but the underlying net/smtp
 // library does not support context natively.
@@ -99,6 +99,7 @@ func (s *EmailSender) SendWithReport(ctx context.Context, msg EmailMessage) (Sen
 
 	slog.Info("sending email",
 		"recipient_count", len(recipients)+len(copies),
+		"primary_count", len(recipients),
 		"copy_count", len(copies),
 		"subject", msg.Subject,
 		"smtp_host", s.cfg.Host,
@@ -121,7 +122,12 @@ func (s *EmailSender) SendWithReport(ctx context.Context, msg EmailMessage) (Sen
 		)
 	}
 
-	slog.Info("email sent successfully", "recipient_count", len(recipients), "subject", msg.Subject)
+	slog.Info("email sent successfully",
+		"recipient_count", len(recipients)+len(copies),
+		"primary_count", len(recipients),
+		"copy_count", len(copies),
+		"subject", msg.Subject,
+	)
 	return report, nil
 }
 
@@ -236,19 +242,19 @@ func sendWithClient(client *smtp.Client, from string, recipients, copies []strin
 		return 0, fmt.Errorf("SMTP closing DATA writer: %w", err)
 	}
 	if err := client.Quit(); err != nil {
-		return 0, err
+		return 0, fmt.Errorf("SMTP QUIT: %w", err)
 	}
 	return copiesFailed, nil
 }
 
-// collectRecipients returns the combined envelope recipients (To + Cc + Bcc plus
-// any extra configured addresses), deduplicated. The extra addresses are the
-// configured BCC list: they are only ever envelope recipients, never a message
-// header, so the visible recipients cannot see them.
-func collectRecipients(msg EmailMessage, extra ...string) []string {
+// collectRecipients returns the envelope recipients the message names itself
+// (To, then Cc, then Bcc), deduplicated. The configured blind copies are not part
+// of this list: they are envelope-only recipients, so they cannot appear in a
+// message header, and configuredCopies decides which of them to add.
+func collectRecipients(msg EmailMessage) []string {
 	seen := make(map[string]struct{})
 	var all []string
-	for _, list := range [][]string{msg.To, msg.Cc, msg.Bcc, extra} {
+	for _, list := range [][]string{msg.To, msg.Cc, msg.Bcc} {
 		for _, addr := range list {
 			if _, ok := seen[addr]; !ok {
 				seen[addr] = struct{}{}

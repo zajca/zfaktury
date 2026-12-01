@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,24 +18,31 @@ import (
 	"github.com/zajca/zfaktury/internal/testutil"
 )
 
-// testEmailSender is a mock email sender for handler tests.
+// testEmailSender is a mock email sender for handler tests. report is what the
+// sender answers with, so a test can simulate a refused configured copy.
 type testEmailSender struct {
-	sent []email.EmailMessage
+	sent   []email.EmailMessage
+	report email.SendReport
 }
 
-func (s *testEmailSender) Send(_ context.Context, msg email.EmailMessage) error {
+func (s *testEmailSender) SendWithReport(_ context.Context, msg email.EmailMessage) (email.SendReport, error) {
 	s.sent = append(s.sent, msg)
-	return nil
+	return s.report, nil
 }
 
 func setupReminderRouter(t *testing.T) (*chi.Mux, *domain.Invoice) {
+	t.Helper()
+	return setupReminderRouterWithSender(t, &testEmailSender{})
+}
+
+// setupReminderRouterWithSender is setupReminderRouter with a chosen sender, so a
+// test can make the sender report a refused configured copy.
+func setupReminderRouterWithSender(t *testing.T, emailSender *testEmailSender) (*chi.Mux, *domain.Invoice) {
 	t.Helper()
 	db := testutil.NewTestDB(t)
 
 	invoiceRepo := repository.NewInvoiceRepository(db)
 	reminderRepo := repository.NewReminderRepository(db)
-
-	emailSender := &testEmailSender{}
 
 	// Seed a customer with email.
 	customer := testutil.SeedContact(t, db, &domain.Contact{
@@ -84,22 +92,71 @@ func TestReminderHandler_SendReminder(t *testing.T) {
 		t.Fatalf("SendReminder status = %d, want %d, body = %s", w.Code, http.StatusCreated, w.Body.String())
 	}
 
-	var resp reminderResponse
-	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+	// Read the body once: decoding from the recorder drains it, and the
+	// no-warnings-key assertion below compares the raw JSON.
+	body := w.Body.String()
+	var resp sendReminderResponse
+	if err := json.NewDecoder(strings.NewReader(body)).Decode(&resp); err != nil {
 		t.Fatalf("decoding response: %v", err)
 	}
 
-	if resp.ID == 0 {
+	if len(resp.Warnings) != 0 {
+		t.Errorf("Warnings = %v, want none for a delivered reminder", resp.Warnings)
+	}
+	if strings.Contains(body, "warnings") {
+		t.Errorf("body = %s, want no warnings key", body)
+	}
+	if resp.Reminder.ID == 0 {
 		t.Error("expected non-zero reminder ID")
 	}
-	if resp.InvoiceID != inv.ID {
-		t.Errorf("InvoiceID = %d, want %d", resp.InvoiceID, inv.ID)
+	if resp.Reminder.InvoiceID != inv.ID {
+		t.Errorf("InvoiceID = %d, want %d", resp.Reminder.InvoiceID, inv.ID)
 	}
-	if resp.ReminderNumber != 1 {
-		t.Errorf("ReminderNumber = %d, want 1", resp.ReminderNumber)
+	if resp.Reminder.ReminderNumber != 1 {
+		t.Errorf("ReminderNumber = %d, want 1", resp.Reminder.ReminderNumber)
 	}
-	if resp.SentTo != "customer@example.com" {
-		t.Errorf("SentTo = %q, want %q", resp.SentTo, "customer@example.com")
+	if resp.Reminder.SentTo != "customer@example.com" {
+		t.Errorf("SentTo = %q, want %q", resp.Reminder.SentTo, "customer@example.com")
+	}
+}
+
+func TestReminderHandler_SendReminder_RefusedCopyWarns(t *testing.T) {
+	sender := &testEmailSender{report: email.SendReport{CopiesFailed: 1}}
+	router, inv := setupReminderRouterWithSender(t, sender)
+	invIDStr := itoa(inv.ID)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/invoices/"+invIDStr+"/remind", nil)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusCreated {
+		t.Fatalf("SendReminder status = %d, want %d, body = %s", w.Code, http.StatusCreated, w.Body.String())
+	}
+
+	var resp sendReminderResponse
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decoding response: %v", err)
+	}
+	if strings.Join(resp.Warnings, ",") != EmailBccCopyFailedWarning {
+		t.Errorf("Warnings = %v, want %q", resp.Warnings, EmailBccCopyFailedWarning)
+	}
+	if resp.Reminder.ID == 0 {
+		t.Error("the reminder was not returned although the customer got the email")
+	}
+
+	// The reminder must be recorded even though a copy was refused.
+	listReq := httptest.NewRequest(http.MethodGet, "/api/v1/invoices/"+invIDStr+"/reminders", nil)
+	listW := httptest.NewRecorder()
+	router.ServeHTTP(listW, listReq)
+	if listW.Code != http.StatusOK {
+		t.Fatalf("ListReminders status = %d, body = %s", listW.Code, listW.Body.String())
+	}
+	var reminders []reminderResponse
+	if err := json.NewDecoder(listW.Body).Decode(&reminders); err != nil {
+		t.Fatalf("decoding reminders: %v", err)
+	}
+	if len(reminders) != 1 {
+		t.Errorf("recorded reminders = %d, want 1", len(reminders))
 	}
 }
 

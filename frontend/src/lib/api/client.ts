@@ -461,7 +461,7 @@ export const invoicesApi = {
 		id: number,
 		data: { to: string; subject: string; body: string; attach_pdf: boolean; attach_isdoc: boolean }
 	) {
-		return post<{ status: string }>(`/invoices/${id}/send-email`, data);
+		return post<SendEmailResult>(`/invoices/${id}/send-email`, data);
 	},
 
 	async exportIsdocBatch(invoiceIds: number[]): Promise<Blob> {
@@ -488,6 +488,31 @@ export interface EmailDefaults {
 	subject: string;
 	body: string;
 }
+
+// SendEmailResult is the answer of POST /invoices/{id}/send-email. A warning
+// means the message went out but not everything about the send succeeded.
+export interface SendEmailResult {
+	status: string;
+	warnings?: string[];
+}
+
+// EmailSentStatusNotUpdatedCode is the code of the 500 answer when the email
+// went out but the invoice could not be marked as sent. The client must not
+// resend.
+export const EmailSentStatusNotUpdatedCode = 'email_sent_status_not_updated';
+
+// EmailSentStatusNotUpdatedBody is that 500 body. It carries the same warning
+// codes as SendEmailResult, so a refused blind copy is not lost when the status
+// update fails. Warnings is absent when every recipient got the message.
+export interface EmailSentStatusNotUpdatedBody {
+	error: string;
+	code: string;
+	warnings?: string[];
+}
+
+// EmailBccCopyFailedWarning is the warning the backend returns when the relay
+// refused a configured blind copy, so the invoice itself still went out.
+export const EmailBccCopyFailedWarning = 'bcc_copy_failed';
 
 export const emailApi = {
 	getDefaults(invoiceNumber: string) {
@@ -1000,9 +1025,16 @@ export interface PaymentReminder {
 	created_at: string;
 }
 
+// RemindResult is the answer of POST /invoices/{id}/remind. A warning means the
+// reminder went out but not everything about the send succeeded.
+export interface RemindResult {
+	reminder: PaymentReminder;
+	warnings?: string[];
+}
+
 export const remindersApi = {
 	sendReminder(invoiceId: number) {
-		return post<PaymentReminder>(`/invoices/${invoiceId}/remind`, {});
+		return post<RemindResult>(`/invoices/${invoiceId}/remind`, {});
 	},
 
 	listReminders(invoiceId: number) {

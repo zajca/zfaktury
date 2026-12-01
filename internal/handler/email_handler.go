@@ -17,8 +17,14 @@ import (
 )
 
 // EmailSentStatusNotUpdatedCode is the error code returned when the email went
-// out but the invoice could not be marked as sent; clients must not resend.
+// out but the invoice could not be marked as sent; clients must not resend. The
+// body also carries warnings, so a refused configured blind copy is not lost.
 const EmailSentStatusNotUpdatedCode = "email_sent_status_not_updated"
+
+// EmailBccCopyFailedWarning is the warning returned when the message was
+// delivered to the visible recipients but the relay refused a configured blind
+// copy. The send still succeeded, so the client warns instead of failing.
+const EmailBccCopyFailedWarning = "bcc_copy_failed"
 
 // EmailHandler handles sending invoices via email.
 type EmailHandler struct {
@@ -61,6 +67,22 @@ type emailDefaultsResponse struct {
 	AttachISDOC bool   `json:"attach_isdoc"`
 	Subject     string `json:"subject"`
 	Body        string `json:"body"`
+}
+
+// sendEmailResponse is the response for POST /api/v1/invoices/{id}/send-email.
+// Warnings is absent when every recipient got the message.
+type sendEmailResponse struct {
+	Status   string   `json:"status"`
+	Warnings []string `json:"warnings,omitempty"`
+}
+
+// sentStatusNotUpdatedResponse is the 500 body when the email went out but the
+// invoice could not be marked as sent. Warnings is absent when every recipient
+// got the message.
+type sentStatusNotUpdatedResponse struct {
+	Error    string   `json:"error"`
+	Code     string   `json:"code"`
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // GetDefaults handles GET /api/v1/email/defaults?invoice_number=XXX.
@@ -253,10 +275,18 @@ func (h *EmailHandler) SendEmail(w http.ResponseWriter, r *http.Request) {
 		Attachments: attachments,
 	}
 
-	if err := h.sender.Send(r.Context(), msg); err != nil {
+	report, err := h.sender.SendWithReport(r.Context(), msg)
+	if err != nil {
 		slog.Error("failed to send invoice email", "error", err, "id", id, "to", req.To)
 		respondError(w, http.StatusInternalServerError, "failed to send email")
 		return
+	}
+
+	// A refused configured blind copy is not fatal: the invoice still went out.
+	// The client only learns that the copy is missing through a warning.
+	var warnings []string
+	if report.CopiesFailed > 0 {
+		warnings = append(warnings, EmailBccCopyFailedWarning)
 	}
 
 	slog.Info("invoice email sent", "id", id, "to", req.To)
@@ -265,13 +295,14 @@ func (h *EmailHandler) SendEmail(w http.ResponseWriter, r *http.Request) {
 	if invoice.Status == domain.InvoiceStatusDraft {
 		if err := h.invoiceSvc.MarkAsSent(r.Context(), id); err != nil {
 			slog.Error("invoice email sent but status update failed", "error", err, "id", id)
-			respondJSON(w, http.StatusInternalServerError, map[string]string{
-				"error": "email was sent, but updating the invoice status to sent failed",
-				"code":  EmailSentStatusNotUpdatedCode,
+			respondJSON(w, http.StatusInternalServerError, sentStatusNotUpdatedResponse{
+				Error:    "email was sent, but updating the invoice status to sent failed",
+				Code:     EmailSentStatusNotUpdatedCode,
+				Warnings: warnings,
 			})
 			return
 		}
 	}
 
-	respondJSON(w, http.StatusOK, map[string]string{"status": "sent"})
+	respondJSON(w, http.StatusOK, sendEmailResponse{Status: "sent", Warnings: warnings})
 }

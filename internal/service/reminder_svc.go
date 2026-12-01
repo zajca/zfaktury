@@ -21,9 +21,10 @@ type reminderInvoiceRepo interface {
 	GetByID(ctx context.Context, id int64) (*domain.Invoice, error)
 }
 
-// reminderEmailSender abstracts email sending for testability.
+// reminderEmailSender abstracts email sending for testability. It reports refused
+// configured blind copies beside an error so a reminder can surface them.
 type reminderEmailSender interface {
-	Send(ctx context.Context, msg email.EmailMessage) error
+	SendWithReport(ctx context.Context, msg email.EmailMessage) (email.SendReport, error)
 }
 
 // reminderSettingsReader abstracts settings lookup for testability.
@@ -57,27 +58,29 @@ func NewReminderService(
 // SendReminder sends a payment reminder for the given invoice.
 // It validates the invoice is overdue, determines the escalation level,
 // generates the appropriate email template, sends the email, and records the reminder.
-func (s *ReminderService) SendReminder(ctx context.Context, invoiceID int64) (*domain.PaymentReminder, error) {
+// The report carries how many configured blind copies the relay refused; the
+// reminder is recorded even then, because the customer did get the message.
+func (s *ReminderService) SendReminder(ctx context.Context, invoiceID int64) (*domain.PaymentReminder, email.SendReport, error) {
 	inv, err := s.invoiceRepo.GetByID(ctx, invoiceID)
 	if err != nil {
-		return nil, fmt.Errorf("getting invoice: %w", err)
+		return nil, email.SendReport{}, fmt.Errorf("getting invoice: %w", err)
 	}
 
 	// Validate invoice is overdue.
 	if !isOverdue(inv) {
-		return nil, domain.ErrInvoiceNotOverdue
+		return nil, email.SendReport{}, domain.ErrInvoiceNotOverdue
 	}
 
 	// Get customer email.
 	if inv.Customer == nil || inv.Customer.Email == "" {
-		return nil, domain.ErrNoCustomerEmail
+		return nil, email.SendReport{}, domain.ErrNoCustomerEmail
 	}
 	customerEmail := inv.Customer.Email
 
 	// Determine reminder level (1-3, capped at 3).
 	count, err := s.reminderRepo.CountByInvoiceID(ctx, invoiceID)
 	if err != nil {
-		return nil, fmt.Errorf("counting reminders: %w", err)
+		return nil, email.SendReport{}, fmt.Errorf("counting reminders: %w", err)
 	}
 	level := count + 1
 	if level > 3 {
@@ -115,8 +118,9 @@ func (s *ReminderService) SendReminder(ctx context.Context, invoiceID int64) (*d
 		BodyHTML: bodyHTML,
 		BodyText: bodyText,
 	}
-	if err := s.emailSender.Send(ctx, msg); err != nil {
-		return nil, fmt.Errorf("sending reminder email: %w", err)
+	report, err := s.emailSender.SendWithReport(ctx, msg)
+	if err != nil {
+		return nil, email.SendReport{}, fmt.Errorf("sending reminder email: %w", err)
 	}
 
 	// Record the reminder.
@@ -129,10 +133,10 @@ func (s *ReminderService) SendReminder(ctx context.Context, invoiceID int64) (*d
 		BodyPreview:    truncate(bodyText, 200),
 	}
 	if err := s.reminderRepo.Create(ctx, reminder); err != nil {
-		return nil, fmt.Errorf("recording reminder: %w", err)
+		return nil, email.SendReport{}, fmt.Errorf("recording reminder: %w", err)
 	}
 
-	return reminder, nil
+	return reminder, report, nil
 }
 
 // GetReminders returns all reminders for the given invoice.

@@ -51,57 +51,103 @@ func (s *EmailSender) IsConfigured() bool {
 	return s.cfg.Host != ""
 }
 
-// Send delivers the message via SMTP. It checks ctx for cancellation before
-// dialing but the underlying net/smtp library does not support context natively.
+// SendReport describes what the relay accepted during a send.
+type SendReport struct {
+	// CopiesFailed counts the configured blind-copy recipients the relay refused.
+	// A non-zero value means the message reached its visible recipients but not
+	// every copy.
+	CopiesFailed int
+}
+
+// Send delivers the message via SMTP and reports only whether the message went
+// out. A refused configured blind copy is not an error, so a caller that cares
+// about it must use SendWithReport.
 func (s *EmailSender) Send(ctx context.Context, msg EmailMessage) error {
+	_, err := s.SendWithReport(ctx, msg)
+	return err
+}
+
+// SendWithReport delivers the message via SMTP and reports how many configured
+// blind copies the relay refused.
+//
+// A recipient the caller put in To, Cc or Bcc is fatal when the relay refuses it:
+// a refusal fails the send before DATA. An address from the configured [smtp] bcc
+// list is best effort: a refusal is counted in the report, never logged with the
+// address, and the message still goes to the visible recipients.
+//
+// It checks ctx for cancellation before dialing but the underlying net/smtp
+// library does not support context natively.
+func (s *EmailSender) SendWithReport(ctx context.Context, msg EmailMessage) (SendReport, error) {
 	if !s.IsConfigured() {
-		return fmt.Errorf("email sender: SMTP not configured (host is empty)")
+		return SendReport{}, fmt.Errorf("email sender: SMTP not configured (host is empty)")
 	}
 
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
+		return SendReport{}, ctx.Err()
 	default:
 	}
 
 	raw, err := buildRawMessage(s.cfg.From, msg)
 	if err != nil {
-		return fmt.Errorf("email sender: building message: %w", err)
+		return SendReport{}, fmt.Errorf("email sender: building message: %w", err)
 	}
 
-	recipients := collectRecipients(msg, s.cfg.Bcc...)
+	recipients := collectRecipients(msg)
+	copies := configuredCopies(msg, s.cfg.Bcc...)
 	addr := fmt.Sprintf("%s:%d", s.cfg.Host, s.cfg.Port)
 
 	slog.Info("sending email",
-		"recipient_count", len(recipients),
+		"recipient_count", len(recipients)+len(copies),
+		"primary_count", len(recipients),
+		"copy_count", len(copies),
 		"subject", msg.Subject,
 		"smtp_host", s.cfg.Host,
 		"smtp_port", s.cfg.Port,
 	)
 
-	if err := s.sendViaSMTP(addr, recipients, raw); err != nil {
-		return fmt.Errorf("email sender: %w", err)
+	copiesFailed, err := s.sendViaSMTP(addr, recipients, copies, raw)
+	if err != nil {
+		return SendReport{}, fmt.Errorf("email sender: %w", err)
 	}
 
-	slog.Info("email sent successfully", "recipient_count", len(recipients), "subject", msg.Subject)
-	return nil
+	report := SendReport{CopiesFailed: copiesFailed}
+	if report.CopiesFailed > 0 {
+		// The address stays out of the log on purpose: a blind copy is a private
+		// address and the count is all an operator needs to see.
+		slog.Warn("email delivered without every configured copy",
+			"copies_failed", report.CopiesFailed,
+			"copy_count", len(copies),
+			"subject", msg.Subject,
+		)
+	}
+
+	slog.Info("email sent successfully",
+		"recipient_count", len(recipients)+len(copies),
+		"primary_count", len(recipients),
+		"copy_count", len(copies),
+		"subject", msg.Subject,
+	)
+	return report, nil
 }
 
 // sendViaSMTP handles three connection modes:
 //   - port 465: implicit TLS
 //   - port 587: STARTTLS
 //   - anything else: plain SMTP
-func (s *EmailSender) sendViaSMTP(addr string, recipients []string, raw []byte) error {
+//
+// It returns the number of refused configured copies and the first fatal error.
+func (s *EmailSender) sendViaSMTP(addr string, recipients, copies []string, raw []byte) (int, error) {
 	from := s.cfg.From
 	auth := s.buildAuth()
 
 	switch s.cfg.Port {
 	case 465:
-		return s.sendTLS(addr, from, recipients, raw, auth)
+		return s.sendTLS(addr, from, recipients, copies, raw, auth)
 	case 587:
-		return s.sendSTARTTLS(addr, from, recipients, raw, auth)
+		return s.sendSTARTTLS(addr, from, recipients, copies, raw, auth)
 	default:
-		return s.sendPlain(addr, from, recipients, raw, auth)
+		return s.sendPlain(addr, from, recipients, copies, raw, auth)
 	}
 }
 
@@ -113,28 +159,28 @@ func (s *EmailSender) buildAuth() smtp.Auth {
 }
 
 // sendTLS connects with implicit TLS (port 465).
-func (s *EmailSender) sendTLS(addr, from string, recipients []string, raw []byte, auth smtp.Auth) error {
+func (s *EmailSender) sendTLS(addr, from string, recipients, copies []string, raw []byte, auth smtp.Auth) (int, error) {
 	tlsCfg := &tls.Config{
 		ServerName: s.cfg.Host,
 		MinVersion: tls.VersionTLS12,
 	}
 	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 15 * time.Second}, "tcp", addr, tlsCfg)
 	if err != nil {
-		return fmt.Errorf("TLS dial %s: %w", addr, err)
+		return 0, fmt.Errorf("TLS dial %s: %w", addr, err)
 	}
 	client, err := smtp.NewClient(conn, s.cfg.Host)
 	if err != nil {
-		return fmt.Errorf("SMTP client over TLS: %w", err)
+		return 0, fmt.Errorf("SMTP client over TLS: %w", err)
 	}
 	defer func() { _ = client.Close() }()
-	return sendWithClient(client, from, recipients, raw, auth)
+	return sendWithClient(client, from, recipients, copies, raw, auth)
 }
 
 // sendSTARTTLS connects plain then upgrades to TLS.
-func (s *EmailSender) sendSTARTTLS(addr, from string, recipients []string, raw []byte, auth smtp.Auth) error {
+func (s *EmailSender) sendSTARTTLS(addr, from string, recipients, copies []string, raw []byte, auth smtp.Auth) (int, error) {
 	client, err := smtp.Dial(addr)
 	if err != nil {
-		return fmt.Errorf("SMTP dial %s: %w", addr, err)
+		return 0, fmt.Errorf("SMTP dial %s: %w", addr, err)
 	}
 	defer func() { _ = client.Close() }()
 
@@ -143,58 +189,72 @@ func (s *EmailSender) sendSTARTTLS(addr, from string, recipients []string, raw [
 		MinVersion: tls.VersionTLS12,
 	}
 	if err := client.StartTLS(tlsCfg); err != nil {
-		return fmt.Errorf("STARTTLS %s: %w", addr, err)
+		return 0, fmt.Errorf("STARTTLS %s: %w", addr, err)
 	}
-	return sendWithClient(client, from, recipients, raw, auth)
+	return sendWithClient(client, from, recipients, copies, raw, auth)
 }
 
 // sendPlain connects without TLS (localhost relay or port 25).
-func (s *EmailSender) sendPlain(addr, from string, recipients []string, raw []byte, auth smtp.Auth) error {
+func (s *EmailSender) sendPlain(addr, from string, recipients, copies []string, raw []byte, auth smtp.Auth) (int, error) {
 	client, err := smtp.Dial(addr)
 	if err != nil {
-		return fmt.Errorf("SMTP dial %s: %w", addr, err)
+		return 0, fmt.Errorf("SMTP dial %s: %w", addr, err)
 	}
 	defer func() { _ = client.Close() }()
-	return sendWithClient(client, from, recipients, raw, auth)
+	return sendWithClient(client, from, recipients, copies, raw, auth)
 }
 
-// sendWithClient performs the SMTP DATA transaction on an already-connected client.
-func sendWithClient(client *smtp.Client, from string, recipients []string, raw []byte, auth smtp.Auth) error {
+// sendWithClient performs the SMTP DATA transaction on an already-connected
+// client and returns the number of refused configured copies.
+//
+// The primary recipients are fatal: a refusal returns before DATA. A refused copy
+// is counted and the transaction continues, so the visible recipients still get
+// the message. The error strings name a recipient by position, never by address.
+func sendWithClient(client *smtp.Client, from string, recipients, copies []string, raw []byte, auth smtp.Auth) (int, error) {
 	if auth != nil {
 		if err := client.Auth(auth); err != nil {
-			return fmt.Errorf("SMTP auth: %w", err)
+			return 0, fmt.Errorf("SMTP auth: %w", err)
 		}
 	}
 	if err := client.Mail(from); err != nil {
-		return fmt.Errorf("SMTP MAIL FROM: %w", err)
+		return 0, fmt.Errorf("SMTP MAIL FROM: %w", err)
 	}
-	for _, rcpt := range recipients {
+	for i, rcpt := range recipients {
 		if err := client.Rcpt(rcpt); err != nil {
-			return fmt.Errorf("SMTP RCPT TO %s: %w", rcpt, err)
+			return 0, fmt.Errorf("SMTP RCPT TO #%d: %w", i+1, err)
+		}
+	}
+	copiesFailed := 0
+	for _, rcpt := range copies {
+		if err := client.Rcpt(rcpt); err != nil {
+			copiesFailed++
 		}
 	}
 	wc, err := client.Data()
 	if err != nil {
-		return fmt.Errorf("SMTP DATA: %w", err)
+		return 0, fmt.Errorf("SMTP DATA: %w", err)
 	}
 	if _, err := wc.Write(raw); err != nil {
 		_ = wc.Close()
-		return fmt.Errorf("SMTP writing message: %w", err)
+		return 0, fmt.Errorf("SMTP writing message: %w", err)
 	}
 	if err := wc.Close(); err != nil {
-		return fmt.Errorf("SMTP closing DATA writer: %w", err)
+		return 0, fmt.Errorf("SMTP closing DATA writer: %w", err)
 	}
-	return client.Quit()
+	if err := client.Quit(); err != nil {
+		return 0, fmt.Errorf("SMTP QUIT: %w", err)
+	}
+	return copiesFailed, nil
 }
 
-// collectRecipients returns the combined envelope recipients (To + Cc + Bcc plus
-// any extra configured addresses), deduplicated. The extra addresses are the
-// configured BCC list: they are only ever envelope recipients, never a message
-// header, so the visible recipients cannot see them.
-func collectRecipients(msg EmailMessage, extra ...string) []string {
+// collectRecipients returns the envelope recipients whose refusal fails the
+// send (To, then Cc, then Bcc), deduplicated. configuredCopies returns the
+// best-effort copies from [smtp] bcc, which are deliberately not in this list:
+// their refusal only counts, it never aborts the transaction.
+func collectRecipients(msg EmailMessage) []string {
 	seen := make(map[string]struct{})
 	var all []string
-	for _, list := range [][]string{msg.To, msg.Cc, msg.Bcc, extra} {
+	for _, list := range [][]string{msg.To, msg.Cc, msg.Bcc} {
 		for _, addr := range list {
 			if _, ok := seen[addr]; !ok {
 				seen[addr] = struct{}{}
@@ -203,6 +263,36 @@ func collectRecipients(msg EmailMessage, extra ...string) []string {
 		}
 	}
 	return all
+}
+
+// configuredCopies returns the configured [smtp] bcc addresses that are not
+// already a recipient of the message, deduplicated. Such an address is
+// envelope-only, so the sender treats its refusal as best effort. An address the
+// caller put in To, Cc or Bcc keeps its visible, fatal role and is not returned
+// here, even when the configuration names it too.
+func configuredCopies(msg EmailMessage, extra ...string) []string {
+	if len(extra) == 0 {
+		return nil
+	}
+	primary := make(map[string]struct{})
+	for _, list := range [][]string{msg.To, msg.Cc, msg.Bcc} {
+		for _, addr := range list {
+			primary[addr] = struct{}{}
+		}
+	}
+	seen := make(map[string]struct{})
+	var copies []string
+	for _, addr := range extra {
+		if _, ok := primary[addr]; ok {
+			continue
+		}
+		if _, ok := seen[addr]; ok {
+			continue
+		}
+		seen[addr] = struct{}{}
+		copies = append(copies, addr)
+	}
+	return copies
 }
 
 // buildRawMessage constructs the full MIME message bytes.

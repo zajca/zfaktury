@@ -1,6 +1,12 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { remindersApi, ApiError, type PaymentReminder } from '$lib/api/client';
+	import {
+		remindersApi,
+		ApiError,
+		EmailBccCopyFailedWarning,
+		type PaymentReminder
+	} from '$lib/api/client';
+	import { toastWarning } from '$lib/data/toast-state.svelte';
 	import { formatDateTime } from '$lib/utils/date';
 	import Card from '$lib/ui/Card.svelte';
 	import Badge from '$lib/ui/Badge.svelte';
@@ -41,7 +47,11 @@
 		try {
 			sending = true;
 			error = null;
-			await remindersApi.sendReminder(invoiceId);
+			const result = await remindersApi.sendReminder(invoiceId);
+			if (result.warnings?.includes(EmailBccCopyFailedWarning)) {
+				// The customer got the reminder, only the blind copy did not.
+				toastWarning('Upomínka byla odeslána, ale skrytou kopii se nepodařilo doručit.');
+			}
 			await loadReminders();
 		} catch (e) {
 			if (e instanceof ApiError) {

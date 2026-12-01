@@ -160,6 +160,7 @@ port = 587
 username = "user"
 password = "pass"
 from = "jan@example.com"
+# bcc = ["jan@example.com"]      # Also deliver every message to these addresses (envelope only, no Bcc header)
 
 [fio]
 api_token = "your-fio-api-token"
@@ -176,6 +177,7 @@ api_key = "sk-your-api-key"
 | `database.path` | Custom SQLite database path. Useful for running multiple instances. Defaults to `~/.zfaktury/zfaktury.db`. |
 | `log.path` | Log file path. When set, logs are written to both stderr and the file. |
 | `log.level` | Log verbosity: `debug`, `info` (default), `warn`, `error`. |
+| `smtp.bcc` | Optional list of extra addresses every sent message is delivered to. They are added to the SMTP envelope only, so no `Bcc:` header is written and the visible recipients cannot see them. Every entry must be a bare address. |
 
 Override data directory with `ZFAKTURY_DATA_DIR` environment variable.
 

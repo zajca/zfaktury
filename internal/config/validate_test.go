@@ -62,6 +62,45 @@ func TestValidate_SMTPHostWithPort(t *testing.T) {
 	}
 }
 
+func TestValidate_SMTPBccValid(t *testing.T) {
+	cfg := validConfig()
+	cfg.SMTP.Bcc = []string{"copy@example.com", "archive@example.com"}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected a valid BCC list to pass, got: %v", err)
+	}
+}
+
+func TestValidate_SMTPBccEmpty(t *testing.T) {
+	cfg := validConfig()
+	cfg.SMTP.Bcc = []string{}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected an empty BCC list to pass, got: %v", err)
+	}
+}
+
+func TestValidate_SMTPBccInvalid(t *testing.T) {
+	// A configured address would otherwise reach RCPT TO and fail every send, so
+	// it is refused at startup.
+	invalid := []string{"nobody", "a@", "a@b@c", "Bcc Person <copy@example.com>", " copy@example.com "}
+	for _, addr := range invalid {
+		t.Run(addr, func(t *testing.T) {
+			cfg := validConfig()
+			cfg.SMTP.Bcc = []string{"copy@example.com", addr}
+
+			err := cfg.Validate()
+			if err == nil {
+				t.Fatal("expected a validation error, got nil")
+			}
+			if !strings.Contains(err.Error(), "smtp.bcc") {
+				t.Errorf("error does not name smtp.bcc: %v", err)
+			}
+			if strings.Contains(err.Error(), strings.TrimSpace(addr)) {
+				t.Errorf("error echoes the offending value: %v", err)
+			}
+		})
+	}
+}
+
 func TestValidate_OCRProviderWithoutAPIKey(t *testing.T) {
 	cfg := validConfig()
 	cfg.OCR.Provider = "openai"
